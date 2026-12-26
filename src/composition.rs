@@ -125,6 +125,26 @@ fn brush(c: &Compositor, glass: &Glass) -> Result<CompositionEffectBrush> {
     Ok(brush)
 }
 
+/// Choose light or dark ink over the neighborhood of each label. The background
+/// is only a shader input, so uncovered pixels stay transparent.
+fn bar_brush(
+    c: &Compositor,
+    mask: &CompositionSurfaceBrush,
+    scale: f32,
+) -> Result<CompositionMaskBrush> {
+    let [r, g, b] = [0.2126, 0.7152, 0.0722].map(|v| -10. * v);
+    #[rustfmt::skip]
+    let effect=matrix(blurred(h!("Paper"),12.*scale)?,[
+        r,r,r,0.,g,g,g,0.,b,b,b,0.,0.,0.,0.,1.,6.15,6.15,6.15,0.
+    ])?;
+    let ink = c.CreateEffectFactory(&effect)?.CreateBrush()?;
+    ink.SetSourceParameter(h!("Paper"), &c.CreateBackdropBrush()?)?;
+    let brush = c.CreateMaskBrush()?;
+    brush.SetMask(mask)?;
+    brush.SetSource(&ink)?;
+    Ok(brush)
+}
+
 pub struct Display {
     compositor: Compositor,
     root: ContainerVisual,
@@ -181,7 +201,20 @@ impl Display {
             Y: h as f32,
         })
     }
+    pub fn bar(&self, image: &Pixmap, scale: f32) -> Result<Layer> {
+        self.draw(0, 0, image, None, Some(scale))
+    }
     pub fn layer(&self, x: i32, y: i32, image: &Pixmap, glass: Option<Glass>) -> Result<Layer> {
+        self.draw(x, y, image, glass, None)
+    }
+    fn draw(
+        &self,
+        x: i32,
+        y: i32,
+        image: &Pixmap,
+        glass: Option<Glass>,
+        ink_scale: Option<f32>,
+    ) -> Result<Layer> {
         let c = &self.compositor;
         let size = Vector2 {
             X: image.width() as f32,
@@ -221,7 +254,11 @@ impl Display {
         sprite.SetSize(size)?;
         let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
         brush.SetStretch(CompositionStretch::None)?;
-        sprite.SetBrush(&brush)?;
+        if let Some(scale) = ink_scale {
+            sprite.SetBrush(&bar_brush(c, &brush, scale)?)?;
+        } else {
+            sprite.SetBrush(&brush)?;
+        }
         container.Children()?.InsertAtTop(&sprite)?;
         let layer = Layer {
             root: self.root.clone(),

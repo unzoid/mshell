@@ -48,6 +48,8 @@ fn now(seconds: bool) -> String {
     let t = unsafe { GetLocalTime() };
     clock(
         t.wDayOfWeek,
+        t.wMonth,
+        t.wDay,
         t.wHour,
         t.wMinute,
         seconds.then_some(t.wSecond),
@@ -62,6 +64,12 @@ struct Shell {
     fonts: Fonts,
     bar: Option<Layer>,
     popup: Option<Layer>,
+    material: Option<Layer>,
+    blur: Option<Layer>,
+    lens: crate::glass::Renderer,
+    scene: Option<tiny_skia::Pixmap>,
+    overlay: HWND,
+    popup_display: Display,
     display: Display,
     state: State,
     layout: Layout,
@@ -76,8 +84,37 @@ impl Shell {
             ..Default::default()
         };
         let fonts = Fonts::new();
-        let layout = Layout::new(&state, &fonts, width as f32 / scale);
+        let layout = Layout::new(&state, width as f32 / scale);
+        // Keep the antialiased visual independent from the integer input region.
+        // The entire shadow window is click-through, including the transparent margin.
+        let overlay = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                CLASS,
+                w!("Glass Shell Material"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                Some(hwnd),
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?
+        };
         let mut this = Self {
+            overlay,
+            material: None,
+            blur: None,
+            scene: None,
+            lens: crate::glass::Renderer::new(scale)?,
+            popup_display: Display::new(overlay)?,
             hwnd,
             reservation: if reserve {
                 Some(Reservation::register(hwnd)?)
@@ -114,11 +151,18 @@ impl Shell {
         } else {
             (0, 0, SWP_NOACTIVATE | SWP_NOMOVE)
         };
-        self.layout = Layout::new(&self.state, &self.fonts, self.width as f32 / self.scale);
+        self.layout = Layout::new(&self.state, self.width as f32 / self.scale);
         let panel = self.layout.panel;
         let height = panel.map_or(bar_height, |p| px(p.y) + px(p.height));
         self.display.size(self.width, height)?;
         self.popup = None;
+        self.material = None;
+        self.blur = None;
+        if panel.is_none() {
+            unsafe {
+                let _ = ShowWindow(self.overlay, SW_HIDE);
+            }
+        }
         // SetWindowRgn also restricts native input, even over windows owned by another process.
         unsafe {
             SetWindowPos(
@@ -158,17 +202,42 @@ impl Shell {
         }
         self.update_bar()?;
         if let (Some(menu), Some(p)) = (self.state.open, panel) {
-            let image = paint::popup(menu, &self.state, &self.fonts, self.scale, true);
-            let m = paint::material(p.height, self.scale);
-            let glass = Glass {
-                compression: 1. - m.face_max_luminance as f32,
-                white: m.face_white as f32,
-                black: m.face_black as f32,
-                sigma: m.fill_blur_radius as f32 * self.scale,
-                saturation: m.face_saturation as f32,
-                radius: RADIUS * self.scale,
-            };
-            self.popup = Some(self.display.layer(px(p.x), px(p.y), &image, Some(glass))?);
+            if self.lens.scale != scale {
+                self.lens = crate::glass::Renderer::new(scale)?;
+            }
+            let image = paint::popup(menu, &self.state, &self.fonts, scale);
+            let area = self.lens.popup(p, self.scene.as_ref())?;
+            let pad = self.lens.margin();
+            if self.scene.is_none() {
+                let m = paint::material(p.height, scale);
+                let glass = Glass {
+                    compression: 1. - m.face_max_luminance as f32,
+                    white: m.face_white as f32,
+                    black: m.face_black as f32,
+                    sigma: m.fill_blur_radius as f32 * scale,
+                    saturation: m.face_saturation as f32,
+                    radius: RADIUS * scale,
+                };
+                let clear = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+                self.blur = Some(self.display.layer(px(p.x), px(p.y), &clear, Some(glass))?);
+            }
+            self.popup_display
+                .size(area.width() as i32, area.height() as i32)?;
+            self.material = Some(self.popup_display.layer(0, 0, &area, None)?);
+            self.popup = Some(self.popup_display.layer(pad, pad, &image, None)?);
+            unsafe {
+                let mut origin = POINT::default();
+                ClientToScreen(self.hwnd, &mut origin).ok()?;
+                SetWindowPos(
+                    self.overlay,
+                    Some(HWND_TOPMOST),
+                    origin.x + px(p.x) - pad,
+                    origin.y + px(p.y) - pad,
+                    area.width() as i32,
+                    area.height() as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )?;
+            }
         }
         Ok(())
     }
@@ -185,19 +254,7 @@ impl Shell {
         if let Some(bar) = &self.bar {
             bar.update(&image)?
         } else {
-            self.bar = Some(self.display.layer(
-                0,
-                0,
-                &image,
-                Some(Glass {
-                    compression: 0.,
-                    white: 1.,
-                    black: 0.,
-                    sigma: 7. * self.scale,
-                    saturation: 1.15,
-                    radius: 0.,
-                }),
-            )?);
+            self.bar = Some(self.display.bar(&image, self.scale)?);
         }
         Ok(())
     }
@@ -214,13 +271,7 @@ impl Shell {
         } else if old.selected != self.state.selected
             && let (Some(menu), Some(layer)) = (self.state.open, &self.popup)
         {
-            layer.update(&paint::popup(
-                menu,
-                &self.state,
-                &self.fonts,
-                self.scale,
-                true,
-            ))?;
+            layer.update(&paint::popup(menu, &self.state, &self.fonts, self.scale))?;
         }
         Ok(())
     }
@@ -407,7 +458,9 @@ pub fn run(demo: bool, verify: bool, macbook: bool, reserve: bool) -> Result<()>
         } else {
             (0, 0, screen)
         };
-        let height = 500.min(GetSystemMetrics(SM_CYSCREEN) - y - 10);
+        let desired =
+            ((33. + GAP + Menu::Apple.height() + crate::glass::MARGIN) * scale).ceil() as i32;
+        let height = 500.max(desired).min(GetSystemMetrics(SM_CYSCREEN) - y - 10);
         let create = |class, h| {
             let mut style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
             if class == SCENE {
@@ -428,23 +481,24 @@ pub fn run(demo: bool, verify: bool, macbook: bool, reserve: bool) -> Result<()>
                 None,
             )
         };
+        let mut picture = None;
         let scene = if demo {
             ensure!(height > 300 && width > 450, "test area is too small");
             let hwnd = create(SCENE, height)?;
             let display = Display::new(hwnd)?;
             display.size(width, height)?;
-            let layer = display.layer(
-                0,
-                0,
-                &reference::backdrop(width as u32, height as u32),
-                None,
-            )?;
+            let pixels = reference::backdrop(width as u32, height as u32);
+            let layer = display.layer(0, 0, &pixels, None)?;
+            if !verify {
+                picture = Some(pixels);
+            }
             Some((hwnd, display, layer))
         } else {
             None
         };
         let hwnd = create(CLASS, 1)?;
         let mut shell = Shell::new(hwnd, width, scale, macbook, reserve)?;
+        shell.scene = picture;
         if let Some((back, _, _)) = &scene {
             let _ = ShowWindow(*back, SW_SHOWNOACTIVATE);
         }
@@ -562,8 +616,8 @@ fn check(shell: &mut Shell, background: HWND, layer: &Layer, phase: u32) -> Resu
         layer.update(&pixels)?;
         Ok(())
     };
-    let sample = |x: f32| -> Result<[i32; 3]> {
-        let pt = point(x, bar + 21.);
+    let sample_at = |x: f32, y: f32| -> Result<[i32; 3]> {
+        let pt = point(x, y);
         ensure!(unsafe { WindowFromPoint(pt) } == hwnd, "test menu occluded");
         let c = unsafe {
             let dc = GetDC(None);
@@ -578,6 +632,7 @@ fn check(shell: &mut Shell, background: HWND, layer: &Layer, phase: u32) -> Resu
             ((c >> 16) & 255) as i32,
         ])
     };
+    let sample = |x| sample_at(x, bar + 21.);
     const RED: [u8; 3] = [164, 55, 55];
     const BLUE: [u8; 3] = [55, 55, 164];
     match phase {
@@ -595,6 +650,14 @@ fn check(shell: &mut Shell, background: HWND, layer: &Layer, phase: u32) -> Resu
             ensure!(
                 unsafe { WindowFromPoint(point(310., bar + 45.)) } == background,
                 "input leaked outside the menu"
+            );
+            let selected = sample_at(190., bar + 53.)?;
+            ensure!(
+                selected
+                    .iter()
+                    .zip([0, 122, 255])
+                    .all(|(&a, b)| a.abs_diff(b) <= 2),
+                "unexpected highlight color {selected:?}"
             );
             pattern(RED, RED)?;
         }
@@ -635,8 +698,17 @@ fn check(shell: &mut Shell, background: HWND, layer: &Layer, phase: u32) -> Resu
             );
             key(VK_ESCAPE)?;
         }
-        _ => {
+        6 => {
             ensure!(shell.state.open.is_none(), "Escape did not dismiss");
+            let ink = sample_at(26., bar / 2.)?;
+            println!("Bar on dark {ink:?}");
+            ensure!(ink.iter().all(|&v| v > 240), "light ink missing");
+            pattern([248; 3], [248; 3])?;
+        }
+        _ => {
+            let ink = sample_at(26., bar / 2.)?;
+            println!("Bar on light {ink:?}");
+            ensure!(ink.iter().all(|&v| v < 24), "dark ink missing");
             ensure!(
                 unsafe { WindowFromPoint(point(100., bar + 15.)) } == background,
                 "closed menu blocks input"

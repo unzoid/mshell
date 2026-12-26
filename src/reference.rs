@@ -5,18 +5,16 @@ use crate::{
     paint::{self, Fonts},
 };
 use anyhow::{Result, ensure};
-use gpui::{AppContext as _, Context, IntoElement, Render, Styled as _, Window, canvas, px};
-use std::rc::Rc;
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
-use uiui::glass::{GlassGroup, GlassShape};
-use uiui_render::{
-    geometry::rect,
-    layer::{Contents, ImageData, Layer},
-};
-
-/// Curves with hard edges and smooth gradients reveal both lens displacement and banding.
+/// A synthetic indigo gradient behind the Apple menu, with curved changes in
+/// luminance to exercise refraction as the user tracks across the other titles.
 pub fn backdrop(width: u32, height: u32) -> Pixmap {
     let mut image = Pixmap::new(width, height).unwrap();
+    let smooth = |v: f32| {
+        let t = v.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let edge = 1.6 / height as f32;
     for (i, p) in image
         .data_mut()
         .as_chunks_mut::<4>()
@@ -26,42 +24,52 @@ pub fn backdrop(width: u32, height: u32) -> Pixmap {
     {
         let x = (i as u32 % width) as f32 / width as f32;
         let y = (i as u32 / width) as f32 / height as f32;
-        let mut color = [22., 32., 94.];
+        let t = (1.15 * y).min(1.);
+        let middle = smooth((t - 0.1) * 2.1);
+        let mut color = [
+            13. + 87. * t + 7. * middle,
+            6. + 58. * t + 12. * middle,
+            136. + 63. * (2. * t - t * t) + 14. * smooth(y * 9.) - 18. * middle * t,
+        ];
         let mut mix = |target: [f32; 3], a: f32| {
             for j in 0..3 {
                 color[j] += (target[j] - color[j]) * a.clamp(0., 1.);
             }
         };
-        let t = 0.54 * x + y;
-        let u = x - 0.18 * t * t;
-        mix([67., 161., 254.], 0.7 + y - x * 1.3);
+        let rise = smooth((x - 0.155) * 3.2);
+        let sky = 0.36 + 0.33 * (x * 6.3 - 1.6).cos();
+        mix([36., 86., 234.], rise * (0.6 + 0.4 * sky));
+        mix([137., 192., 255.], rise * smooth((y + sky - 0.5) * 1.32));
         mix(
-            [253., 148., 168.],
-            (x * 3.1 + y * 0.68 - 0.27).clamp(0., 1.),
+            [255., 183., 216.],
+            rise * smooth(1. - ((x - 0.60) * 2.6).abs()) * smooth(y * 1.6),
         );
-        mix([255., 220., 169.], 1. - ((x - 0.5) * 4. + y * 0.59).abs());
-        let a = y - 0.51 - 0.21 * (x * 6.6 - 0.7).cos() + 0.26 * x;
-        if a > 0. {
-            mix([239., 95., 147.], 1.);
-            mix([109., 42., 163.], (a * 1.75).sqrt() + x * 0.38);
-        }
-        let b = y - 0.52 + 0.27 * (x * 5.2 + 1.4).sin() + 0.46 * x;
-        if b > 0. {
-            mix([137., 75., 255.], 1.);
-            mix([38., 31., 130.], (b * 1.3).sqrt() + 0.3 * x);
-            mix([250., 150., 216.], (1. - b * 8.).powi(3).max(0.) * 0.86);
-        }
-        let c = y - 0.91 + (x - 0.37).powi(2) * 2.8 + 0.12 * (7. * x).sin();
-        if c > 0. {
-            mix([36., 169., 248.], 1.);
-            mix([5., 24., 109.], (c * 1.6).sqrt() + 0.18);
-            mix([87., 228., 255.], (1. - c * 5.).powi(3).max(0.));
-        }
-        if u < 0.145 {
-            mix([38., 92., 242.], 1.);
-            mix([10., 14., 74.], (0.145 - u).sqrt() * 2.2);
-            mix([113., 229., 255.], (1. - (0.145 - u) * 28.).powi(3).max(0.));
-        }
+        // A narrow curved ridge crosses the panel so the optics are visible
+        // even at the leftmost menu position.
+        let u = x * width as f32 / height as f32 - 0.46 - 0.58 * (y - 0.79).powi(2);
+        let shoulder = smooth(u / (0.005 + edge) + 0.5) * smooth(1. - u * 1.6);
+        mix([20., 19., 125.], shoulder * 0.9);
+        mix([134., 162., 255.], shoulder * 0.76 * (-u.abs() * 25.).exp());
+        let far = y - 0.58 + 0.24 * (x * 7.7 + 0.4).cos() + 0.26 * x;
+        let fade = smooth((x - 0.15) * 6.5);
+        let blue = fade * smooth(far / (0.003 + edge) + 0.5);
+        mix([111., 178., 255.], blue);
+        mix([68., 57., 218.], blue * smooth(far * 1.75 + 0.12));
+        mix([221., 209., 255.], blue * 0.68 * (-far.abs() * 18.).exp());
+        let fold = y - 0.94 + 0.50 * (x * 5.2 - 0.78).sin() + 0.57 * x;
+        let violet = fade * smooth(fold / (0.002 + edge) + 0.5);
+        mix([162., 142., 255.], violet);
+        mix([68., 35., 200.], violet * smooth(fold * 1.8 + 0.2));
+        mix(
+            [246., 217., 255.],
+            violet * 0.74 * (-fold.abs() * 15.).exp(),
+        );
+        let front = y - 0.91 - 0.29 * (x * 5.1 - 1.73).cos() + 0.58 * x;
+        let wave = fade * smooth(front / (0.002 + edge) + 0.5);
+        mix([52., 165., 251.], wave);
+        mix([21., 34., 168.], wave * smooth(front * 1.55 + 0.1));
+        mix([12., 17., 102.], wave * smooth(front * 0.99));
+        mix([134., 245., 255.], wave * 0.86 * (-front.abs() * 12.).exp());
         // Fixed, zero-mean dither at the last quantization step.
         let noise = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 / 255. - 0.5;
         for j in 0..3 {
@@ -72,22 +80,7 @@ pub fn backdrop(width: u32, height: u32) -> Pixmap {
     image
 }
 
-struct Scene {
-    base: Layer,
-    _glass: GlassGroup,
-}
-impl Render for Scene {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let base = self.base.clone();
-        canvas(
-            |_, _, _| {},
-            move |bounds, (), win, _| uiui_render::paint(&base, bounds.origin, bounds, win),
-        )
-        .size_full()
-    }
-}
-
-fn composite(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
+pub fn composite(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
     dst.draw_pixmap(
         x,
         y,
@@ -105,70 +98,17 @@ fn render(width: u32, height: u32, scale: f32, fonts: &Fonts, macbook: bool) -> 
         macbook,
         ..Default::default()
     };
-    let layout = Layout::new(&state, fonts, width as f32 / scale);
+    let layout = Layout::new(&state, width as f32 / scale);
     let p = layout.panel.unwrap();
-    let image = backdrop(width, height);
-    // The full-resolution bar is a sibling of the glass, just as on the desktop.
-    // Keep its glyphs out of the texture filtering and color conversion below.
-    let bar = paint::bar(width, scale, &layout, &state, "Sat  9:41 AM", fonts);
-    let mut clean = image
-        .clone_rect(tiny_skia::IntRect::from_xywh(0, 0, width, bar.height()).unwrap())
-        .unwrap();
-    composite(&mut clean, &bar, 0, 0);
-    let mut pixels = image.take();
-    for px in pixels.as_chunks_mut::<4>().0 {
-        px.swap(0, 2)
-    }
-    let (w, h) = (width as f32 / scale, height as f32 / scale);
-    let base = Layer::new();
-    base.set_frame(rect(0., 0., w.into(), h.into()));
-    base.set_contents(Contents::Image {
-        data: Rc::new(ImageData {
-            width,
-            height,
-            pixels,
-        }),
-        tint: None,
-    });
-    let group = GlassGroup::new(scale.into());
-    group.set_material(paint::material(p.height, scale));
-    group.set_shapes([GlassShape::new(
-        rect(p.x.into(), p.y.into(), POPUP_WIDTH.into(), p.height.into()),
-        RADIUS.into(),
-    )]);
-    base.add_sublayer(group.layer());
-    let mut cx = gpui::TestAppContext::builder()
-        .with_text_system(gpui_platform::current_text_system())
-        .with_renderer_factory(gpui_platform::current_headless_renderer)
-        .build();
-    let handle = cx.open_headless_window(gpui::size(px(w), px(h)), |_, app| {
-        app.new(|_| Scene {
-            base,
-            _glass: group,
-        })
-    })?;
-    cx.platform()
-        .window(handle.into())
-        .unwrap()
-        .simulate_scale_factor_change(scale);
-    cx.run_until_parked();
-    let shot = cx.capture_screenshot(handle.into())?;
-    ensure!(
-        shot.pixels().len() == (width * height) as usize,
-        "unexpected GPUI target size"
-    );
-    let mut image = Pixmap::new(width, height).unwrap();
-    for (pixel, &[b, g, r, a]) in image
-        .data_mut()
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(shot.pixels())
-    {
-        pixel.copy_from_slice(&[r, g, b, a]);
-    }
-    composite(&mut image, &clean, 0, 0);
-    let popup = paint::popup(Menu::Apple, &state, fonts, scale, false);
+    let mut image = backdrop(width, height);
+    let mut gpu = crate::glass::Renderer::new(scale)?;
+    let base = gpu.popup(p, Some(&image))?;
+    let x = (p.x * scale).round() as i32;
+    let y = (p.y * scale).round() as i32;
+    composite(&mut image, &base, x - gpu.margin(), y - gpu.margin());
+    let bar = paint::bar(width, scale, &layout, &state, "Sat Dec 26  2:47 PM", fonts);
+    composite(&mut image, &bar, 0, 0);
+    let popup = paint::popup(Menu::Apple, &state, fonts, scale);
     composite(
         &mut image,
         &popup,
@@ -203,8 +143,23 @@ pub fn export() -> Result<()> {
             macbook: mac,
             ..Default::default()
         };
-        let layout = Layout::new(&state, &fonts, width as f32 / scale);
-        let idle = paint::bar(width, scale, &layout, &state, "Sat  9:41 AM", &fonts);
+        let layout = Layout::new(&state, width as f32 / scale);
+        let idle = paint::bar(width, scale, &layout, &state, "Sat Dec 26  2:47 PM", &fonts);
+        if mac {
+            image
+                .clone_rect(tiny_skia::IntRect::from_xywh(10, 68, 458, 540).unwrap())
+                .unwrap()
+                .save_png("captures/windows-apple-2x.png")?;
+            for (name, start, w) in [("finder", 0, 800), ("status", 2344, 276)] {
+                let mut ink = idle
+                    .clone_rect(tiny_skia::IntRect::from_xywh(start, 0, w, 66).unwrap())
+                    .unwrap();
+                for p in ink.data_mut().as_chunks_mut::<4>().0 {
+                    *p = [p[3], p[3], p[3], 255];
+                }
+                ink.save_png(format!("captures/{name}-coverage.png"))?;
+            }
+        }
         let mut scene = backdrop(width, height);
         composite(&mut scene, &idle, 0, 0);
         scene

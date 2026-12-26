@@ -1,53 +1,66 @@
 # Glass Shell
 
-A Windows 11 prototype of a macOS-style menu bar. The first release draws a dark bar on the primary display and maps Finder-style menus to Windows folders and settings. The clock uses local time. Explorer, the taskbar, the registry, and startup settings stay in place.
+Windows 11 menu bar prototype for the primary display. Keep your normal Windows scale. The default 33 pt bar is 41 pixels at 125% and 66 pixels at 200%.
 
-## Try it
+## Try the portable build
 
-Extract the portable folder. **Preview.cmd** opens a sample desktop with two native windows. **Start.cmd** opens the bar across your primary display and reserves space for maximized windows until you quit. Run one copy at a time.
+Extract the full folder, then run one launcher at a time.
 
-Click a title and move across the bar to switch menus. Press and drag to select, or use the arrow keys and Enter. Click elsewhere or press Escape to dismiss. With the bar focused, Escape again quits. The Apple menu also has **Quit Glass Shell**. In the View menu, toggle the MacBook height or clock seconds. Preferences last for this session.
+- **Preview.cmd** opens an interactive sample desktop with a synthetic blue wallpaper. Its menu actions can open real Windows applications.
+- **Start.cmd** places the bar across your primary display. Explorer reserves space above maximized windows until you quit. Opening a menu leaves the work area unchanged.
 
-From PowerShell in the portable folder, these switches are available.
+Click a title and move across the bar to switch menus. Press and drag to select, or use the arrow keys and Enter. Click elsewhere or press Escape to dismiss. With the bar focused, Escape again quits. You can also choose **Quit Glass Shell** from the Apple menu.
+
+**View** lets you switch bar height and toggle clock seconds for this session. The clock uses Windows local time. No changes are made to startup, the registry, system fonts or display settings.
+
+## Rendering
+
+[GPUI-Glass](https://github.com/unzoid/GPUI-Glass/tree/e2e80a24388ba4dadf7d2def3a5391ad9db0a627) renders the popup with a D3D11 surface, a dark Regular material and a rounded GlassShape. The light, shadow and edge coverage are separated from the background by rendering against two neutral backdrops. A transparent, click-through window carries the visual layers. Its shadow can extend beyond the input region. The material survives hover changes, which update the text and selection layer.
+
+- The preview and exported scenes give the full GPUI-Glass lens access to an application-owned background. This includes samples beyond the menu edges.
+- On the desktop, Windows Composition refreshes a live backdrop with blur, saturation and luminance compression under the GPUI highlights and shadow. The shell does not read other windows into the GPUI renderer. Desktop refraction and dispersion over other apps remain incomplete.
+- The bar itself is transparent. Windows Composition chooses light or dark lettering from the nearby backdrop. Text and icons use coverage masks. Vector artwork and dynamic text are rasterized with four samples per axis and resolved at the actual display scale.
+
+Finder-style menus contain fixed Windows shortcuts. They do not yet follow the foreground application. Force Quit opens Task Manager. Sleep, Restart and Shut Down are disabled. The status icons are launchers with fixed imagery, including the charging symbol. There is no live battery or Wi-Fi telemetry yet. Explorer and its taskbar stay installed. This build has no Dock or system-wide window decorations.
+
+## MacBook measurements
+
+The source display measured 1470 × 956 pt at 2×. The bar uses the Finder Accessibility frames, including the 1 pt overlap between adjacent titles. Its Apple hit target begins at x = 10 pt and spans 34 pt. The selected background is 42 × 24 pt. The Apple menu begins at (5, 34) pt, measures 229 × 305 pt and has 5 pt padding, 24 pt rows and 11 pt separators. The selected row has an 8 pt radius and an opaque #007AFF fill. A separate GPU test checks shadow falloff against the captured alpha values.
+
+The personal build uses two local grayscale masks under `references/local`, next to the executable or relative to the working directory. They contain only the static Apple and Finder titles and four status symbols. They are split into individual controls and resampled by pixel area. No account row, wallpaper, Mac screenshots or Apple font file is needed at runtime. These masks are excluded from Git. Without them the shell draws vector symbols and Inter, which is also used for the clock and menu rows. The popup text differs from macOS.
+
+## Command line
 
 | Command | Behavior |
 | --- | --- |
-| `.\glass-shell.exe --demo` | Opens a 1400 × 500 px test scene on a large enough display. Menu items launch real applications. |
-| `.\glass-shell.exe --reserve` | Asks Explorer for a strip above maximized windows. Closing normally releases it. |
-| `.\glass-shell.exe` | Overlays the bar at the top of the desktop. It may cover window controls. |
-| `.\glass-shell.exe --reserve --macbook` | Uses the measured 33 pt bar height with desktop reservation. |
-| `.\glass-shell.exe --verify` | Runs a short, visible check against a second test window and exits. Keep the pointer outside the test scene. |
-| `.\glass-shell.exe --render` | Writes GPUI-Glass scenes and open and idle bar crops under `captures`. |
+| `.\glass-shell.exe --demo` | Opens the interactive sample. |
+| `.\glass-shell.exe --reserve` | Reserves the desktop strip. |
+| `.\glass-shell.exe --reserve --compact` | Uses a 24 pt strip. The default is `--macbook`. |
+| `.\glass-shell.exe` | Overlays the bar without reserving space. It may cover window controls. |
+| `.\glass-shell.exe --verify` | Opens a short visible test using a second window. Keep the pointer outside the test area. |
+| `.\glass-shell.exe --render` | Writes synthetic Windows renders, bar crops and coverage masks under `captures`. |
 | `.\glass-shell.exe --compare reference.png candidate.png` | Compares equal-sized PNGs and writes `captures/difference.png`. |
 
-## What actually runs
+## Build and verify
 
-The live window uses a [Windows Composition backdrop brush](https://learn.microsoft.com/en-us/uwp/api/windows.ui.composition.compositor.createbackdropbrush) and a [composition effect graph](https://learn.microsoft.com/en-us/uwp/api/windows.ui.composition.compositor.createeffectfactory). Two blurred samples feed an arithmetic product and a color matrix derived from [GPUI-Glass](https://github.com/unzoid/GPUI-Glass/tree/e2e80a24388ba4dadf7d2def3a5391ad9db0a627). This handles luminance compression, saturation, black level and white level. DWM updates the backdrop. The application uploads its own foreground surfaces only when something changes. The optional [appbar registration](https://learn.microsoft.com/en-us/windows/win32/shell/application-desktop-toolbars) reserves the strip independently of the open menu.
-
-Full lens displacement runs in the offscreen GPUI-Glass renderer against an application-owned test pattern. The live desktop has blur and adaptive color, with an approximate rim. It lacks per-pixel refraction, spectral dispersion, variable blur and the full shadow. The desktop path uses no screen-recording loop or code inside another process. Verification reads individual test pixels only.
-
-The menus are fixed shortcuts. They do not mirror the foreground application's commands. The status icons are launchers, with no network or battery telemetry. No Dock or window chrome is installed. There is no system-wide change to fonts or corners.
-
-## Reference and verification
-
-The MacBook Air report measured a 1470 × 956 pt desktop at 2× on macOS 27.2.1, a 33 pt bar, and a 179 pt camera area between x = 645.5 and 824.5 pt. The menu font measured 13 pt with 16 pt line height and a 13 pt baseline. The application title was bold. The menu bar PNG and Accessibility frames were unavailable during the locked session. The 24 pt desktop height, padding, corner shapes and icons remain provisional.
-
-Windows uses the Inter faces bundled by GPUI-Glass. The regular advance scale is fit to “Edit View Window Help” at 139.65 pt and the bold scale to “File” at 22.84 pt. The independent regular “File” check came out at 21.07 pt, versus 21.06 pt measured on the Mac. Different outlines and antialiasing remain visible.
-
-Keep Windows at the normal scale. The 125% scene is 1400 × 500 px with a 30 px bar. The 2× scene is a 2940 × 800 px top crop with a 66 px bar. The word “macbook” in an output filename describes a render profile. All included previews are Windows outputs.
-
-For reference comparisons, use the same wallpaper, application, clock, profile, crop and color space. For the built-in Mac display compare a 2940 × 66 px menu strip with `captures/macbook-idle.png`. The diff counts any changed premultiplied RGBA channel, reports the mean and worst absolute channel error, and shows the largest error at each pixel in red at 4× gain and green at 1×. It does no rescaling or color profile conversion. A mismatched wallpaper or clock also changes these numbers.
-
-## Build from the repository
-
-Use the MSVC Rust toolchain pinned in `rust-toolchain.toml`, Visual Studio C++ Build Tools, and a Windows SDK with the FXC shader compiler. GPUI-Glass is pinned to commit `e2e80a2`. Local edits to a sibling checkout are separate. The headless reference renderer uses GPUI's test support.
+Use the MSVC Rust toolchain pinned in `rust-toolchain.toml`, Visual Studio C++ Build Tools, and a Windows SDK with FXC. GPUI-Glass is pinned to commit `e2e80a2`. GPUI test support supplies the headless renderer used in the live application as well as the reference scenes.
 
 ```powershell
-cargo test --locked
+cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -- --include-ignored
 cargo build --release --locked
 .\target\release\glass-shell.exe --verify
 .\target\release\glass-shell.exe --render
 ```
 
-The live check changes the lower window between two solid colors and a sharp split. It tests color response, spatial mixing, opening, separator skipping, title switching, dismissal and input outside the menu. It does not measure latency, GPU load or 480 Hz behavior.
+The GPU test needs D3D11. The live check samples known pixels on our own test windows. It checks the material against solid colors and a sharp split, light and dark bar lettering, the blue hover fill, keyboard navigation, dismissal and input outside the menu.
+
+For the private 2× calibration assets, run these checks after rendering.
+
+```powershell
+.\target\release\glass-shell.exe --compare references/local/bar-alpha-topleft@2x.png captures/finder-coverage.png
+.\target\release\glass-shell.exe --compare references/local/status-alpha-span@2x.png captures/status-coverage.png
+```
+
+The two checks verify placement and coverage of the reused masks. They exclude the clock, popup, backdrop and color response. All packaged previews are Windows outputs. The file named `desktop.png` is the 125% compact test scene and `macbook.png` is a 2× render. The `live.png` capture shows the running Windows preview.

@@ -1,11 +1,10 @@
 //! All coordinates are logical points. Both the renderer and input use this layout.
-use crate::paint::Fonts;
 
-pub const POPUP_WIDTH: f32 = 234.;
-pub const GAP: f32 = 4.;
-pub const RADIUS: f32 = 15.;
-pub const PAD: f32 = 6.;
-const ROW: f32 = 23.;
+pub const POPUP_WIDTH: f32 = 229.;
+pub const GAP: f32 = 1.;
+pub const RADIUS: f32 = 13.;
+pub const PAD: f32 = 5.;
+const ROW: f32 = 24.;
 const DIVIDER: f32 = 11.;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -16,6 +15,7 @@ pub enum Action {
     Profile,
     Quit,
     Separator,
+    Disabled,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +49,7 @@ pub enum Menu {
     Window,
     Help,
     Network,
+    Power,
     Search,
     Control,
     Time,
@@ -79,10 +80,13 @@ impl Menu {
                 LINE,
                 RECENT,
                 LINE,
-                TASKS,
+                Item("Force Quit…", Open("taskmgr.exe")),
                 LINE,
-                Item("Power Options…", Open("ms-settings:powersleep")),
+                Item("Sleep", Disabled),
+                Item("Restart…", Disabled),
+                Item("Shut Down…", Disabled),
                 LINE,
+                Item("Lock Screen Settings…", Open("ms-settings:lockscreen")),
                 QUIT,
             ],
             Finder => &[
@@ -136,6 +140,13 @@ impl Menu {
                 Item("Accessibility…", Open("ms-settings:easeofaccess")),
                 Item("Windows Update…", Open("ms-settings:windowsupdate")),
             ],
+            Power => &[
+                Item("Power Settings…", Open("ms-settings:powersleep")),
+                Item(
+                    "Battery Usage…",
+                    Open("ms-settings:batterysaver-usagedetails"),
+                ),
+            ],
             Network => &[
                 WIFI,
                 Item("Wi-Fi…", Open("ms-settings:network-wifi")),
@@ -178,6 +189,9 @@ impl Menu {
     }
 }
 impl Item {
+    pub fn enabled(&self) -> bool {
+        !matches!(self.1, Separator | Disabled)
+    }
     pub fn height(&self) -> f32 {
         if self.1 == Separator { DIVIDER } else { ROW }
     }
@@ -220,7 +234,7 @@ impl State {
             .map_or(if dir > 0 { -1 } else { 0 }, |i| i as isize);
         for _ in 0..n {
             i = (i + dir).rem_euclid(n);
-            if items[i as usize].1 != Separator {
+            if items[i as usize].enabled() {
                 self.selected = Some(i as usize);
                 return;
             }
@@ -228,7 +242,7 @@ impl State {
     }
     pub fn activate(&mut self) -> Option<Action> {
         let item = self.open?.items().get(self.selected?)?.1;
-        if item == Separator {
+        if matches!(item, Separator | Disabled) {
             return None;
         }
         self.focus(None);
@@ -247,46 +261,58 @@ pub struct Layout {
     pub panel: Option<Panel>,
 }
 impl Layout {
-    pub fn new(state: &State, fonts: &Fonts, width: f32) -> Self {
+    pub fn new(state: &State, width: f32) -> Self {
+        // AX frames in points. macOS gives each adjacent pair a shared point.
         let mut tabs = vec![Tab {
             menu: Apple,
-            x: 8.,
-            w: 32.,
+            x: 10.,
+            w: 34.,
         }];
-        let mut right = width - 9.;
+        let extra = if state.seconds { 21. } else { 0. };
+        let mut right = width - 20.;
         let mut status = Vec::new();
-        // Keep the clock hit box stable while the minute changes.
-        for (menu, w) in [
-            (Time, if state.seconds { 122. } else { 96. }),
-            (Control, 35.),
-            (Search, 33.),
-            (Network, 35.),
+        for (menu, offset, w) in [
+            (Time, 144., 124. + extra),
+            (Control, 186., 26.),
+            (Search, 227., 34.),
+            (Power, 260., 26.),
+            (Network, 298., 22.),
         ] {
-            if right - w < 118. {
+            let x = width - offset - extra;
+            if x < 108. {
                 break;
             }
-            right -= w;
-            status.push(Tab { menu, x: right, w });
+            right = x;
+            status.push(Tab { menu, x, w });
         }
-        let mut x = 40.;
-        for menu in [Finder, File, Edit, View, Go, Window, Help] {
-            let w = fonts.width(menu.title(), menu == Finder) + 19.;
-            if x + w > right - 5. {
+        for (menu, x, w) in [
+            (Finder, 43., 62.),
+            (File, 104., 42.),
+            (Edit, 145., 45.),
+            (View, 189., 50.),
+            (Go, 238., 38.),
+            (Window, 275., 69.),
+            (Help, 343., 49.),
+        ] {
+            if x + w > right - 2. {
                 break;
             }
             tabs.push(Tab { menu, x, w });
-            x += w;
         }
         tabs.extend(status.into_iter().rev());
         let bar = state.bar();
         let panel = tabs.iter().find(|t| Some(t.menu) == state.open).map(|t| {
-            let x = if [Network, Search, Control, Time].contains(&t.menu) {
+            let x = if [Network, Power, Search, Control, Time].contains(&t.menu) {
                 t.x + t.w - POPUP_WIDTH
             } else {
                 t.x
             };
             Panel {
-                x: x.clamp(5., (width - POPUP_WIDTH - 5.).max(5.)).round(),
+                x: if t.menu == Apple {
+                    5.
+                } else {
+                    x.clamp(5., (width - POPUP_WIDTH - 5.).max(5.))
+                },
                 y: bar + GAP,
                 height: t.menu.height(),
             }
@@ -309,7 +335,7 @@ impl Layout {
         }
         menu.rows()
             .find(|(_, top, item)| {
-                item.1 != Separator && y >= p.y + top && y < p.y + top + item.height()
+                item.enabled() && y >= p.y + top && y < p.y + top + item.height()
             })
             .map(|r| r.0)
     }
@@ -323,22 +349,33 @@ impl Layout {
     }
 }
 
-pub fn clock(day: u16, hour: u16, minute: u16, second: Option<u16>) -> String {
+pub fn clock(
+    day: u16,
+    month: u16,
+    date: u16,
+    hour: u16,
+    minute: u16,
+    second: Option<u16>,
+) -> String {
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][month.saturating_sub(1) as usize % 12];
     let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][day as usize % 7];
     let suffix = if hour < 12 { "AM" } else { "PM" };
     let h = (hour + 11) % 12 + 1;
     let seconds = second.map_or_else(String::new, |v| format!(":{v:02}"));
-    format!("{day}  {h}:{minute:02}{seconds} {suffix}")
+    format!("{day} {month} {date}  {h}:{minute:02}{seconds} {suffix}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paint::Fonts;
     #[test]
     fn clock_handles_midnight_noon_and_week_rollover() {
-        assert_eq!(clock(0, 0, 5, None), "Sun  12:05 AM");
-        assert_eq!(clock(6, 12, 35, Some(3)), "Sat  12:35:03 PM");
-        assert_eq!(clock(3, 23, 59, None), "Wed  11:59 PM");
+        assert_eq!(clock(0, 1, 1, 0, 5, None), "Sun Jan 1  12:05 AM");
+        assert_eq!(clock(6, 12, 26, 12, 35, Some(3)), "Sat Dec 26  12:35:03 PM");
+        assert_eq!(clock(3, 5, 4, 23, 59, None), "Wed May 4  11:59 PM");
     }
 
     #[test]
@@ -355,7 +392,7 @@ mod tests {
             macbook: true,
             ..Default::default()
         };
-        let layout = Layout::new(&state, &fonts, 1470.);
+        let layout = Layout::new(&state, 1470.);
         let image = crate::paint::bar(2940, 2., &layout, &state, "Sat  9:41 AM", &fonts);
         assert_eq!((image.width(), image.height()), (2940, 66));
         for t in layout.tabs {
@@ -372,10 +409,10 @@ mod tests {
         for width in [320., 720., 1120., 1470., 2048.] {
             for scale in [1., 1.25, 1.5, 2.] {
                 let mut state = State::default();
-                let layout = Layout::new(&state, &fonts, width);
+                let layout = Layout::new(&state, width);
                 let mut end = 0.;
                 for t in &layout.tabs {
-                    assert!(t.x >= end - 0.01 && t.x + t.w <= width);
+                    assert!(t.x >= end - 1.01 && t.x + t.w <= width);
                     end = t.x + t.w;
                     let pixel = |v: f32| (v * scale).round() / scale;
                     assert_eq!(
@@ -383,7 +420,7 @@ mod tests {
                         Some(t.menu)
                     );
                     state.focus(Some(t.menu));
-                    let open = Layout::new(&state, &fonts, width);
+                    let open = Layout::new(&state, width);
                     let p = open.panel.unwrap();
                     assert!(p.x >= 0. && p.x + POPUP_WIDTH <= width);
                     for (i, y, item) in t.menu.rows() {
@@ -392,13 +429,51 @@ mod tests {
                             pixel(p.x + 11.),
                             pixel(p.y + y + item.height() / 2.),
                         );
-                        assert_eq!(hit, (item.1 != Separator).then_some(i));
+                        assert_eq!(hit, (item.enabled()).then_some(i));
                         assert!(fonts.width(item.0, false) < POPUP_WIDTH - 40.);
                     }
                     assert_eq!(open.row_at(t.menu, p.x - 1., p.y + 10.), None);
                 }
             }
         }
+    }
+
+    #[test]
+    fn apple_menu_matches_accessibility_and_hover_capture() {
+        let state = State {
+            open: Some(Apple),
+            selected: Some(2),
+            macbook: true,
+            ..Default::default()
+        };
+        let layout = Layout::new(&state, 1470.);
+        assert_eq!(
+            layout.panel,
+            Some(Panel {
+                x: 5.,
+                y: 34.,
+                height: 305.
+            })
+        );
+        assert_eq!(layout.tab_at(9., 10.), None);
+        assert_eq!(layout.tab_at(43., 10.), Some(Apple));
+        assert_eq!(layout.tab_at(44., 10.), Some(Finder));
+        let fonts = Fonts::new();
+        let popup = crate::paint::popup(Apple, &state, &fonts, 2.);
+        assert_eq!((popup.width(), popup.height()), (458, 610));
+        let at = |x, y| popup.pixel(x, y).unwrap();
+        assert_eq!(at(9, 104).alpha(), 0);
+        assert_eq!(at(448, 104).alpha(), 0);
+        assert_eq!(at(10, 80).alpha(), 0);
+        for y in 80..128 {
+            let c = at(360, y);
+            assert_eq!(
+                [c.red(), c.green(), c.blue(), c.alpha()],
+                [0, 122, 255, 255]
+            );
+        }
+        let rounded = (80..96).any(|y| (10..26).any(|x| (1..255).contains(&at(x, y).alpha())));
+        assert!(rounded, "hover corners must contain partial coverage");
     }
 
     #[test]
