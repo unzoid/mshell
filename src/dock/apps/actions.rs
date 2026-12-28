@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
-use super::identity::{raise_plan, window_aumid};
+use super::identity::{raise_plan, read_window_id};
 use super::pinned::apps_folder_arg;
 use super::shortcut::read_shortcut;
 use super::win::{Com, is_exe, process_exe, window_class, window_pid};
@@ -136,7 +136,7 @@ pub fn force_quit(app: &AppKey, all: &[Running]) {
         let mut others: Vec<_> = others.into_iter().map(owner_pid).collect();
         for (hwnd, pid) in unseen.into_iter().map(with_pid) {
             let shares = own.iter().any(|own| own.1 == pid);
-            if shares && (is_hung(hwnd) || window_id(hwnd) != id) {
+            if shares && !is_same_app(&id, &window_id(hwnd)) {
                 others.push(pid);
             }
         }
@@ -170,12 +170,14 @@ fn app_windows() -> Vec<isize> {
     all
 }
 
-fn is_hung(hwnd: isize) -> bool {
-    unsafe { IsHungAppWindow(HWND(hwnd as *mut _)).as_bool() }
+/// Nothing if it can't be read. Most windows can be read and have no id.
+fn window_id(hwnd: isize) -> Option<Option<String>> {
+    read_window_id(HWND(hwnd as *mut _)).ok()
 }
 
-fn window_id(hwnd: isize) -> Option<String> {
-    window_aumid(HWND(hwnd as *mut _))
+/// Two ids that can't be read may be of two apps.
+fn is_same_app(own: &Option<Option<String>>, other: &Option<Option<String>>) -> bool {
+    own.is_some() && own == other
 }
 
 /// Which processes end, and which windows are only asked to close.
@@ -430,7 +432,7 @@ fn owner_pid(hwnd: isize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{direct_exe, ending};
+    use super::{direct_exe, ending, is_same_app};
     use crate::dock::apps::{App, AppKey, Launch};
     use std::path::PathBuf;
 
@@ -479,6 +481,16 @@ mod tests {
         // The third window has no process that is known.
         let own = [(1, 10), (2, 20), (3, 0), (4, 10)];
         assert_eq!(ending(&own, &[20, 0]), (vec![10], vec![2, 3]));
+    }
+
+    #[test]
+    fn windows_that_cannot_be_read_are_of_another_app() {
+        let id = |own: &str| Some(Some(own.to_owned()));
+        assert!(is_same_app(&id("mail"), &id("mail")));
+        assert!(is_same_app(&Some(None), &Some(None)));
+        assert!(!is_same_app(&id("mail"), &id("music")));
+        assert!(!is_same_app(&id("mail"), &Some(None)));
+        assert!(!is_same_app(&None, &None));
     }
 
     #[test]

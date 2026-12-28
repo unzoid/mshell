@@ -105,8 +105,8 @@ const WAITS: Duration = Duration::from_millis(150);
 const HOPS: Duration = Duration::from_secs(20);
 /// An app that wants to be looked at hops for one round.
 const CALLING: Duration = Duration::from_millis(1900);
-/// Whether a game still runs is asked no more often than this.
-const PLAYS: Duration = Duration::from_secs(5);
+/// Whether something can be done to windows again is asked no more often than this.
+const RETRIES: Duration = Duration::from_secs(5);
 /// The first frame waits so long for icons.
 const PATIENCE: Duration = Duration::from_millis(1500);
 
@@ -331,8 +331,9 @@ struct Dock {
     frames: HashMap<isize, RECT>,
     /// Windows that the genie knows.
     prepared: HashSet<isize>,
-    /// When a game was seen last. Nothing is done to windows meanwhile.
-    played: Option<Instant>,
+    /// When it was seen last that nothing may be done to windows, since somebody plays or another
+    /// one of us still looks after them.
+    waits: Option<Instant>,
     hand: Hand,
     moved: Option<Moved>,
     began: Instant,
@@ -427,7 +428,7 @@ impl Dock {
             icons: HashMap::new(),
             frames: HashMap::new(),
             prepared: HashSet::new(),
-            played: None,
+            waits: None,
             hand: Hand::Free,
             moved: None,
             began: Instant::now(),
@@ -595,7 +596,11 @@ impl Dock {
         let (Some(genie), Some(guard)) = (&air.genie, &mut self.guard) else {
             return;
         };
-        if self.played.is_some_and(|own| own.elapsed() < PLAYS) {
+        if self.waits.is_some_and(|own| own.elapsed() < RETRIES) {
+            return;
+        }
+        if !guard.has_windows() {
+            self.waits = Some(Instant::now());
             return;
         }
         let news = alive.difference(&self.prepared).copied();
@@ -612,7 +617,7 @@ impl Dock {
                 false => genie.forget(hwnd).is_ok(),
             };
             if !done && genie::game_running() {
-                self.played = Some(Instant::now());
+                self.waits = Some(Instant::now());
                 return;
             }
             if is_new {

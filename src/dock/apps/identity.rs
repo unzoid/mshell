@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, IsHungAppWindow,
@@ -442,15 +442,20 @@ fn foreground_window(counted: &[isize]) -> Option<isize> {
 
 /// `System.AppUserModel.ID` that the window itself carries. A frozen window is not asked, since
 /// its property store lives in its process; the process answers for it instead.
-pub(crate) fn window_aumid(hwnd: HWND) -> Option<String> {
+fn window_aumid(hwnd: HWND) -> Option<String> {
+    read_window_id(hwnd).ok().flatten()
+}
+
+/// Tells a window without an id from one whose id can't be read.
+pub(crate) fn read_window_id(hwnd: HWND) -> windows::core::Result<Option<String>> {
     if unsafe { IsHungAppWindow(hwnd).as_bool() } {
-        return None;
+        return Err(E_FAIL.into());
     }
-    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd).ok()? };
-    let value = unsafe { store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()? };
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd)? };
+    let value = unsafe { store.GetValue(&PKEY_APP_USER_MODEL_ID)? };
     let text = value.to_string();
     let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    Ok((!text.is_empty()).then(|| text.to_owned()))
 }
 
 fn is_frame_host(exe: &Path) -> bool {

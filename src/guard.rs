@@ -3,8 +3,10 @@
 use crate::taskbar;
 use std::{
     collections::HashSet,
+    fs::File,
     io::{self, BufRead as _, BufReader, Write as _},
     os::windows::process::CommandExt as _,
+    path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
     time::Duration,
@@ -18,10 +20,54 @@ const READY: &str = "waits";
 /// The second process says that it is there within this time, or it isn't trusted.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// Where our processes leave each other word.
+pub fn folder() -> io::Result<PathBuf> {
+    let all = std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?;
+    Ok(PathBuf::from(all).join("Glass Shell"))
+}
+
+/// Only one of all our processes has this at a time. Windows takes it back when that one ends.
+pub struct Turn(File);
+
+impl Turn {
+    /// Looks after the windows that Windows doesn't animate.
+    const WINDOWS: &str = "windows.lock";
+    /// Changes the taskbar, or the note about it.
+    pub const TASKBAR: &str = "taskbar.lock";
+
+    fn file(what: &str) -> io::Result<File> {
+        let folder = folder()?;
+        std::fs::create_dir_all(&folder)?;
+        let mut file = File::options();
+        let file = file.write(true).create(true).truncate(false);
+        file.open(folder.join(what))
+    }
+
+    pub fn wait(what: &str) -> io::Result<Self> {
+        let file = Self::file(what)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+
+    /// Nothing while another one has it.
+    pub fn now(what: &str) -> Option<Self> {
+        let file = Self::file(what).ok()?;
+        file.try_lock().ok()?;
+        Some(Self(file))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The second process also finishes what could not be given back at a normal end, and then ends too.
 pub struct Guard {
     /// Windows closes this when we end, which is what the second process waits for.
     hears: ChildStdin,
+    windows: Option<Turn>,
 }
 
 impl Guard {
@@ -59,7 +105,19 @@ impl Guard {
             return Err(none());
         }
         writeln!(hears, "process {}", std::process::id())?;
-        Ok((Self { hears }, process))
+        let own = Self {
+            hears,
+            windows: None,
+        };
+        Ok((own, process))
+    }
+
+    /// False while one of us that was here before still has windows to give back.
+    pub fn has_windows(&mut self) -> bool {
+        if self.windows.is_none() {
+            self.windows = Turn::now(Turn::WINDOWS);
+        }
+        self.windows.is_some()
     }
 
     /// Windows no longer animates this window, until we end.
@@ -112,12 +170,18 @@ pub fn wait() -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    // Nothing is done to windows while somebody plays.
-    while !taken.windows.is_empty() && genie::game_running() {
-        std::thread::sleep(Duration::from_secs(10));
-    }
-    for own in taken.windows {
-        genie::animate(HWND(own as *mut _));
+    while !taken.windows.is_empty() {
+        // One of us that began since then looks after the windows until it ends.
+        let turn = Turn::wait(Turn::WINDOWS);
+        // Nothing is done to windows while somebody plays.
+        if genie::game_running() {
+            drop(turn);
+            std::thread::sleep(Duration::from_secs(10));
+            continue;
+        }
+        for own in taken.windows.drain() {
+            genie::animate(HWND(own as *mut _));
+        }
     }
     Ok(())
 }
@@ -141,6 +205,27 @@ mod tests {
         // Windows does the same when the first one is killed.
         drop(own);
         process.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "has a folder of its own, so it runs alone"]
+    fn windows_of_a_newer_one_are_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("LOCALAPPDATA", folder.path()) };
+        let (mut older, mut its) = Guard::start().unwrap();
+        assert!(older.has_windows());
+        older.remember(1).unwrap();
+        let (mut newer, mut waits) = Guard::start().unwrap();
+        assert!(!newer.has_windows());
+        // The older one can't finish, as while somebody plays, and the newer one comes first.
+        older.windows = None;
+        assert!(newer.has_windows());
+        drop(older);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(its.try_wait().unwrap().is_none());
+        drop(newer);
+        its.wait().unwrap();
+        waits.wait().unwrap();
     }
 
     #[test]
