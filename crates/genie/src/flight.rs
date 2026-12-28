@@ -324,6 +324,7 @@ impl Sky {
             Err(error) => {
                 // The Dock only knows the windows that were there from the start.
                 host.rest();
+                let _ = unsafe { self.dev.Commit() };
                 self.hosts.push(host);
                 Err(error)
             }

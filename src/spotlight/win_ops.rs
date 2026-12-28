@@ -64,10 +64,10 @@ use windows::{
             Shell::{
                 BHID_EnumItems, DROPFILES, FILEOPERATION_FLAGS, FO_DELETE, FOF_ALLOWUNDO,
                 FOF_NOERRORUI, FOF_SILENT, FOLDERID_AppsFolder, IEnumShellItems, IShellItem,
-                KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION,
-                SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHFILEOPSTRUCTW,
-                SHFileOperationW, SHGetKnownFolderItem, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
-                SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW, ShellExecuteW,
+                KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+                SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW,
+                SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderItem, SIGDN_FILESYSPATH,
+                SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW, ShellExecuteW,
             },
             WindowsAndMessaging::{
                 BringWindowToTop, EnumWindows, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
@@ -1254,7 +1254,9 @@ pub fn open_aumid(aumid: &str) -> Result<(), String> {
 
 /// This waits, and says whether it worked, so it is not for the thread of the windows.
 pub fn open_aumid_now(aumid: &str) -> Result<(), String> {
-    shell_execute_now("open", &app_target(aumid)?, "")
+    let target = app_target(aumid)?;
+    // Whoever asks has another way, so Windows shows no message of its own.
+    crate::system::beside(move || shell_execute_now("open", &target, "", SEE_MASK_FLAG_NO_UI))
 }
 
 fn app_target(aumid: &str) -> Result<String, String> {
@@ -1674,14 +1676,14 @@ fn describe_file_kind(path: &Path, is_dir: bool) -> String {
 fn shell_execute(verb: &str, target: &str, params: &str) -> Result<(), String> {
     let (verb, target, params) = (verb.to_owned(), target.to_owned(), params.to_owned());
     crate::system::aside(move || {
-        if let Err(err) = shell_execute_now(&verb, &target, &params) {
+        if let Err(err) = shell_execute_now(&verb, &target, &params, 0) {
             eprintln!("{err}");
         }
     });
     Ok(())
 }
 
-fn shell_execute_now(verb: &str, target: &str, params: &str) -> Result<(), String> {
+fn shell_execute_now(verb: &str, target: &str, params: &str, how: u32) -> Result<(), String> {
     let verb_h = HSTRING::from(verb);
     let target_h = HSTRING::from(target);
     let params_h = HSTRING::from(params);
@@ -1710,7 +1712,7 @@ fn shell_execute_now(verb: &str, target: &str, params: &str) -> Result<(), Strin
 
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC,
+            fMask: SEE_MASK_NOASYNC | how,
             lpVerb: if verb.is_empty() {
                 PCWSTR::null()
             } else {
@@ -1911,6 +1913,13 @@ pub fn local_ip_addresses() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_that_is_not_there_says_so_without_a_message() {
+        let start = std::time::Instant::now();
+        assert!(open_aumid_now("GlassShell.Nothing.Has.This_id!App").is_err());
+        assert!(start.elapsed().as_secs() < 5);
+    }
 
     #[test]
     fn only_one_thread_has_the_clipboard() {

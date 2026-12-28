@@ -132,6 +132,14 @@ impl Kind {
 
 impl AppearanceView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // A window that is put away isn't drawn again, so these end a drag.
+        cx.observe_window_activation(window, |own, window, _| {
+            if !window.is_window_active() {
+                own.let_go();
+            }
+        })
+        .detach();
+        cx.on_release(|own, _| own.let_go()).detach();
         let mut prefs = prefs::get();
         let switches = Kind::ALL.map(|kind| {
             let on = *kind.of(&mut prefs);
@@ -274,6 +282,13 @@ impl AppearanceView {
             .occlude()
             .children(rows);
         Some(deferred(list))
+    }
+
+    /// The end of a drag, which is when the choice is kept.
+    fn let_go(&mut self) {
+        if std::mem::take(&mut self.held) {
+            prefs::save();
+        }
     }
 
     fn change(&mut self, keeps: bool, cx: &mut Context<Self>, how: impl FnOnce(&mut Prefs)) {
@@ -706,7 +721,7 @@ fn heading(what: &'static str) -> Div {
 }
 
 impl Render for AppearanceView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shows.set(self.prefs.glass);
         let shows = self.shows.clone();
         let photo = canvas(
@@ -909,10 +924,6 @@ impl Render for AppearanceView {
                     .font_weight(FontWeight::BOLD)
                     .child("Appearance"),
             );
-        if self.held && !window.is_window_active() {
-            self.held = false;
-            prefs::save();
-        }
         div()
             .track_focus(&self.focus)
             .size_full()
@@ -942,18 +953,10 @@ impl Render for AppearanceView {
                 if event.pressed_button == Some(MouseButton::Left) {
                     own.slide(event.position.x, cx);
                 } else {
-                    own.held = false;
-                    prefs::save();
+                    own.let_go();
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|own, _, _, _| {
-                    if std::mem::take(&mut own.held) {
-                        prefs::save();
-                    }
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(|own, _, _, _| own.let_go()))
             .on_key_down(cx.listener(|own, event: &KeyDownEvent, window, cx| {
                 if TextField::focused(window, cx).is_some() {
                     return;
