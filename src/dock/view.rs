@@ -2,16 +2,13 @@
 use super::{
     geometry::{self, Lens, Metrics, Row},
     glass::{self, Bubble, Platter, Tail},
-    motion::{self, Hops},
+    motion::{self, Hops, Way},
 };
 use crate::overlay::StageBelow;
 use gpui::{Context, IntoElement, Render, SharedString, Styled as _, Window, canvas};
 use std::{rc::Rc, time::Instant};
 use tiny_skia::Pixmap;
-use uiui::{
-    animation::{Animated, Spring},
-    text::{Alignment, Paragraph, TextStyle},
-};
+use uiui::text::{Alignment, Paragraph, TextStyle};
 use uiui_render::{
     color::{Color, rgba},
     geometry::{Rect, point, rect},
@@ -19,7 +16,7 @@ use uiui_render::{
 };
 
 /// From the bottom of the glass to the end of the screen.
-pub const BELOW: f64 = 3.;
+pub const BELOW: f64 = 5.;
 /// A name has this much room above the Dock.
 const LABEL_HIGH: f64 = 26.;
 const LABEL_PAD: f64 = 14.;
@@ -98,13 +95,15 @@ pub struct Face {
 struct Tile {
     face: Face,
     /// 1 when it has all of its room.
-    room: Animated,
+    room: Way,
+    leaves: bool,
     /// How far it still is from its place.
-    slide: Animated,
-    shade: Animated,
+    slide: Way,
+    /// How much of its dot is seen.
+    dot: Way,
     hops: Option<(Hops, Instant)>,
-    /// It ends with the hop that it is in.
-    lands: bool,
+    /// When it is on the ground again, and stays there.
+    lands: Option<Instant>,
     layers: Layers,
 }
 
@@ -114,7 +113,8 @@ struct Layers {
     shade: Layer,
     badge: Layer,
     dot: Layer,
-    drawn: Option<(usize, usize)>,
+    /// Which picture the layer has.
+    drawn: Option<usize>,
 }
 
 impl Layers {
@@ -139,7 +139,7 @@ struct Label {
     bubble: Bubble,
     text: Layer,
     all: Layer,
-    seen: Animated,
+    seen: Way,
     shown: Option<(Key, SharedString)>,
     wide: f64,
 }
@@ -155,13 +155,12 @@ pub struct DockView {
     label: Label,
     root: Layer,
     row: Layer,
-    lens: Animated,
+    lens: Way,
     pointer: Option<f64>,
     hot: Option<Key>,
     pressed: Option<Key>,
     quiet: bool,
     laid: Row,
-    last: Option<Instant>,
 }
 
 impl DockView {
@@ -173,7 +172,7 @@ impl DockView {
             bubble: Bubble::new(scale),
             text: Layer::new(),
             all: Layer::new(),
-            seen: Animated::at(0.),
+            seen: Way::at(0.),
             shown: None,
             wide: 0.,
         };
@@ -192,13 +191,12 @@ impl DockView {
             label,
             root,
             row,
-            lens: Animated::at(0.),
+            lens: Way::at(0.),
             pointer: None,
             hot: None,
             pressed: None,
             quiet: false,
             laid: Row::default(),
-            last: None,
         }
     }
 
@@ -208,83 +206,88 @@ impl DockView {
 
     /// Takes over what there is now. What is new makes room for itself, and what is gone leaves,
     /// unless there was nothing before.
-    pub fn show(&mut self, faces: Vec<Face>) {
+    pub fn show(&mut self, faces: Vec<Face>, now: Instant) {
         let first = self.tiles.is_empty();
-        let before: Vec<(Key, f64)> = self.middles();
+        let before = self.middles(now);
         let mut old = std::mem::take(&mut self.tiles);
         for face in faces {
             let known = old.iter().position(|own| own.face.key == face.key);
-            // What left before it stays before it.
             if let Some(at) = known {
-                self.tiles.extend(old.drain(..at).map(Tile::leave));
+                // What leaves before it stays before it.
+                let gone = old.drain(..at).collect::<Vec<_>>();
+                let (gone, later): (Vec<_>, Vec<_>) = gone.into_iter().partition(|own| own.leaves);
+                self.tiles.extend(gone);
                 let mut own = old.remove(0);
-                own.face = face;
-                own.room.target = 1.;
-                own.layers.drawn = None;
+                old.splice(0..0, later);
+                own.take(face, now);
                 self.tiles.push(own);
             } else {
-                let own = Tile {
-                    face,
-                    room: Animated {
-                        target: 1.,
-                        ..Animated::at(if first { 1. } else { 0. })
-                    },
-                    slide: Animated::at(0.),
-                    shade: Animated::at(0.),
-                    hops: None,
-                    lands: false,
-                    layers: Layers::new(),
-                };
+                let own = Tile::new(face, !first, now);
                 self.row.add_sublayer(&own.layers.all);
                 self.tiles.push(own);
             }
         }
-        self.tiles.extend(old.into_iter().map(Tile::leave));
+        for mut own in old {
+            own.leave(now);
+            self.tiles.push(own);
+        }
+        if first {
+            return;
+        }
         // What changed places with others goes to its new one from where it is.
-        if !first {
-            for (key, middle) in self.middles() {
-                let Some((_, from)) = before.iter().find(|own| own.0 == key) else {
-                    continue;
-                };
-                let own = self.tiles.iter_mut().find(|own| own.face.key == key);
-                if let Some(own) = own
-                    && (from - middle).abs() > 0.01
-                {
-                    own.slide.value += from - middle;
-                }
+        for (key, middle) in self.middles(now) {
+            let from = before.iter().find(|own| own.0 == key).map(|own| own.1);
+            let own = self.tiles.iter_mut().find(|own| own.face.key == key);
+            if let (Some(from), Some(own)) = (from, own)
+                && (from - middle).abs() > self.metrics.cell() / 4.
+            {
+                own.slide = Way::start(from - middle, 0., motion::SLIDES, now);
             }
         }
     }
 
-    fn middles(&self) -> Vec<(Key, f64)> {
-        let row = geometry::row(&self.widths(), self.metrics, None);
-        let keys = self.tiles.iter().map(|own| own.face.key.clone());
-        keys.zip(row.places.iter().map(|own| own.middle)).collect()
+    fn middles(&self, now: Instant) -> Vec<(Key, f64)> {
+        let row = geometry::row(&self.widths(now), self.metrics, None);
+        let at = |(own, place): (&Tile, &geometry::Place)| {
+            (own.face.key.clone(), place.middle + own.slide.value(now))
+        };
+        self.tiles.iter().zip(&row.places).map(at).collect()
     }
 
-    fn widths(&self) -> Vec<f64> {
+    fn widths(&self, now: Instant) -> Vec<f64> {
         let wide = |own: &Tile| match own.face.kind {
             Kind::Line => self.metrics.line(),
             _ => self.metrics.cell(),
         };
-        let part = |own: &Tile| own.room.value.clamp(0., 1.);
-        self.tiles.iter().map(|own| wide(own) * part(own)).collect()
+        let all = self.tiles.iter();
+        all.map(|own| wide(own) * own.room.value(now)).collect()
     }
 
     /// Where the pointer is, from the middle of the Dock.
-    pub fn point(&mut self, x: Option<f64>) {
-        if x.is_some() {
-            self.pointer = x;
+    pub fn point(&mut self, x: Option<f64>, now: Instant) {
+        let to = f64::from(u8::from(x.is_some()));
+        if self.lens.to() != to {
+            let left = (to - self.lens.value(now)) * (self.metrics.large - self.metrics.tile);
+            self.lens.go(to, motion::magnifies(left), now);
         }
-        self.lens.target = if x.is_some() { 1. } else { 0. };
-        self.hot = x.and_then(|x| self.at(x)).map(|own| own.0);
+        self.pointer = x.or(self.pointer);
+        self.hot = x.and_then(|x| self.at(x, now)).map(|own| own.0);
+        // A name is there at once. Between two things it is gone at once, and it only fades when
+        // the pointer leaves.
+        if self.hot.is_some() && !self.quiet {
+            self.label.seen = Way::at(1.);
+        } else if x.is_some() || self.quiet {
+            self.label.seen = Way::at(0.);
+        } else {
+            self.label.seen.go(0., motion::NAME_LEAVES, now);
+        }
     }
 
     /// What is at `x`, and where the middle of that is.
-    pub fn at(&self, x: f64) -> Option<(Key, f64)> {
-        let at = self.laid.at(x, &self.widths())?;
-        let own = &self.tiles[at];
-        (!matches!(own.face.kind, Kind::Line) && own.room.target > 0.)
+    pub fn at(&self, x: f64, now: Instant) -> Option<(Key, f64)> {
+        let at = self.laid.at(x, &self.widths(now), self.metrics)?;
+        let own = self.tiles.get(at)?;
+        (!matches!(own.face.kind, Kind::Line) && !own.leaves)
             .then(|| (own.face.key.clone(), self.laid.places[at].middle))
     }
 
@@ -302,16 +305,20 @@ impl DockView {
     /// While a menu is open there are no names.
     pub fn set_quiet(&mut self, quiet: bool) {
         self.quiet = quiet;
+        if quiet {
+            self.label.seen = Way::at(0.);
+        }
     }
 
     pub fn hop(&mut self, key: &Key, hops: Option<Hops>, now: Instant) {
         if let Some(own) = self.tiles.iter_mut().find(|own| own.face.key == *key) {
-            match hops {
-                Some(hops) if own.hops.is_none_or(|before| before.0 != hops) => {
-                    (own.hops, own.lands) = (Some((hops, now)), false);
+            match (hops, own.hops) {
+                (Some(hops), Some((before, _))) if hops == before => own.lands = None,
+                (Some(hops), _) => (own.hops, own.lands) = (Some((hops, now)), None),
+                (None, Some((hops, since))) => {
+                    own.lands = Some(since + hops.lands(now.saturating_duration_since(since)));
                 }
-                Some(_) => own.lands = false,
-                None => own.lands = own.hops.is_some(),
+                (None, None) => (),
             }
         }
     }
@@ -321,56 +328,33 @@ impl DockView {
         (self.laid.left, self.laid.right)
     }
 
-    /// Moves everything on, and returns whether something is still on its way.
+    /// Lets go of what has left, and returns whether something is still on its way.
     fn step(&mut self, now: Instant) -> bool {
-        let time = self
-            .last
-            .map_or(0., |last| now.saturating_duration_since(last).as_secs_f64())
-            .min(0.05);
-        let mut moves = false;
-        let mut on = |own: &mut Animated, spring: Spring| {
-            own.advance(spring, time);
-            moves |= own.settle(1e-3, 1e-2);
-        };
-        on(&mut self.lens, motion::lens());
-        self.label.seen.target = f64::from(u8::from(self.hot.is_some() && !self.quiet));
-        on(&mut self.label.seen, motion::fade());
-        for own in &mut self.tiles {
-            on(&mut own.room, motion::room());
-            on(&mut own.slide, motion::slide());
-            let dark = self.pressed.as_ref() == Some(&own.face.key);
-            own.shade.target = f64::from(u8::from(dark));
-            on(&mut own.shade, motion::press());
-            if let Some((_, since)) = own.hops {
-                let gone = now.saturating_duration_since(since);
-                if own.lands && gone.as_secs_f64() % motion::HOP.as_secs_f64() < time {
-                    own.hops = None;
-                }
+        let mut moves = self.lens.moves(now) || self.label.seen.moves(now);
+        self.tiles.retain_mut(|own| {
+            if own.lands.is_some_and(|lands| now >= lands) {
+                (own.hops, own.lands) = (None, None);
             }
-        }
-        moves |= self.tiles.iter().any(|own| own.hops.is_some());
-        self.tiles.retain(|own| {
-            let gone = own.room.target == 0. && own.room.value < 0.004;
+            let on_its_way = own.room.moves(now);
+            moves |= on_its_way || own.slide.moves(now) || own.dot.moves(now) || own.hops.is_some();
+            let gone = own.leaves && !on_its_way;
             if gone {
                 own.layers.all.remove_from_superlayer();
             }
             !gone
         });
-        self.last = moves.then_some(now);
         moves
     }
 
     /// `view` is the size of the window.
     fn lay(&mut self, now: Instant, view: (f64, f64), window: &mut Window) {
-        let widths = self.widths();
+        let widths = self.widths(now);
+        let strength = self.lens.value(now);
         let magnifies = self.metrics.large > self.metrics.tile;
         let lens = self
             .pointer
-            .filter(|_| magnifies && self.lens.value > 0.)
-            .map(|at| Lens {
-                at,
-                strength: self.lens.value,
-            });
+            .filter(|_| magnifies && strength > 0.)
+            .map(|at| Lens { at, strength });
         self.laid = geometry::row(&widths, self.metrics, lens);
         let (middle, bottom) = (view.0 / 2., view.1 - BELOW);
         let high = self.metrics.high();
@@ -380,17 +364,26 @@ impl DockView {
             whole(middle + self.laid.right),
         );
         let place = rect(left, whole(bottom - high), right - left, whole(high));
-        self.platter.set(place, self.scale);
+        self.platter.set(place, self.metrics, self.scale);
+        let on = On {
+            middle,
+            platter: place,
+            metrics: self.metrics,
+            scale: self.scale,
+            now,
+        };
         for (own, at) in self.tiles.iter_mut().zip(&self.laid.places) {
-            own.lay(*at, middle, place, self.metrics, self.scale, now);
+            let pressed = self.pressed.as_ref() == Some(&own.face.key);
+            own.lay(*at, pressed, &on);
         }
-        self.lay_label(middle, place, window);
+        self.lay_label(middle, place, now, window);
     }
 
-    fn lay_label(&mut self, middle: f64, platter: Rect, window: &mut Window) {
+    fn lay_label(&mut self, middle: f64, platter: Rect, now: Instant, window: &mut Window) {
         let label = &mut self.label;
-        label.all.set_hidden(label.seen.value <= 0.);
-        label.all.set_opacity(label.seen.value.clamp(0., 1.));
+        let seen = label.seen.value(now);
+        label.all.set_hidden(seen <= 0.);
+        label.all.set_opacity(seen);
         if let Some(hot) = &self.hot
             && let Some(own) = self.tiles.iter().find(|own| own.face.key == *hot)
             && label.shown.as_ref() != Some(&(hot.clone(), own.face.name.clone()))
@@ -420,12 +413,11 @@ impl DockView {
         let top = platter.min_y() - over - TIP - LABEL_TAIL.high - LABEL_HIGH;
         let on = |v: f64| (v * self.scale).round() / self.scale;
         let place = rect(on(x - wide / 2.), on(top), wide, LABEL_HIGH);
+        let material = glass::label(place, self.scale);
         label.bubble.set(
-            place,
-            LABEL_HIGH / 2.,
-            x,
-            LABEL_TAIL,
-            glass::label(place, self.scale),
+            (place, LABEL_HIGH / 2.),
+            (x, LABEL_TAIL),
+            material,
             self.scale,
         );
         let text = rect(place.min_x() + LABEL_PAD, place.min_y(), label.wide, LABEL_HIGH);
@@ -433,44 +425,104 @@ impl DockView {
     }
 }
 
+/// What a tile is laid out on.
+struct On {
+    /// The middle of the Dock in the window.
+    middle: f64,
+    platter: Rect,
+    metrics: Metrics,
+    scale: f64,
+    now: Instant,
+}
+
+impl On {
+    /// The nearest place that begins with a pixel.
+    fn pixel(&self, own: f64) -> f64 {
+        (own * self.scale).round() / self.scale
+    }
+}
+
 impl Tile {
-    fn leave(mut self) -> Self {
-        self.room.target = 0.;
-        self
+    fn new(face: Face, comes: bool, now: Instant) -> Self {
+        let is_app = matches!(face.kind, Kind::App { .. });
+        let room = match comes {
+            // A window comes with an animation of its own, and only has to get room.
+            true if is_app => Way::start(0.1, 1., motion::COMES, now),
+            true => Way::start(0., 1., motion::LEAVES, now),
+            false => Way::at(1.),
+        };
+        let runs = f64::from(u8::from(face.runs));
+        Self {
+            face,
+            room,
+            leaves: false,
+            slide: Way::at(0.),
+            dot: Way::at(runs),
+            hops: None,
+            lands: None,
+            layers: Layers::new(),
+        }
     }
 
-    fn lay(&mut self, at: geometry::Place, middle: f64, platter: Rect, metrics: Metrics, scale: f64, now: Instant) {
-        let room = self.room.value.clamp(0., 1.);
-        let x = middle + at.middle + self.slide.value;
-        let on = |v: f64| (v * scale).round() / scale;
+    fn take(&mut self, face: Face, now: Instant) {
+        if self.leaves {
+            self.leaves = false;
+            self.room.go(1., motion::COMES, now);
+        }
+        if face.runs != self.face.runs {
+            match face.runs {
+                true => self.dot.go(1., motion::DOT, now),
+                false => self.dot = Way::at(0.),
+            }
+        }
+        self.face = face;
+        self.layers.drawn = None;
+    }
+
+    fn leave(&mut self, now: Instant) {
+        if !self.leaves {
+            self.leaves = true;
+            self.room.go(0., motion::LEAVES, now);
+        }
+    }
+
+    fn lay(&mut self, at: geometry::Place, pressed: bool, on: &On) {
+        let (metrics, platter, now) = (on.metrics, on.platter, on.now);
+        let x = on.middle + at.middle + self.slide.value(now);
         let layers = &mut self.layers;
-        layers.all.set_opacity(room);
         if let Kind::Line = self.face.kind {
-            let part = metrics.tile / 64.;
-            layers.art.set_background(LINE_COLOR);
-            layers.art.set_frame(rect(
-                on(x - 0.5),
-                on(platter.min_y() + 11. * part),
-                on(1.).max(1. / scale),
-                on(platter.size.height - 22. * part),
-            ));
+            let high = metrics.line_high();
+            let place = rect(
+                on.pixel(x - 0.5),
+                on.pixel(platter.center().y - high / 2.),
+                on.pixel(1.).max(1. / on.scale),
+                on.pixel(high),
+            );
+            glass::lightens(&layers.art, 65.);
+            layers.art.set_frame(place);
             return;
         }
-        let rest = on(metrics.art());
+        let room = self.room.value(now);
+        let seen = match self.leaves {
+            true => room,
+            false => ((room - 0.1) / 0.9).clamp(0., 1.),
+        };
+        layers.art.set_opacity(seen);
+        let rest = on.pixel(metrics.art());
         let side = rest * at.scale * room;
-        let up = self.hops.map_or(0., |(_, since)| {
-            motion::hop(now.saturating_duration_since(since)) * rest
+        let up = self.hops.map_or(0., |(hops, since)| {
+            hops.high(now.saturating_duration_since(since), metrics.tile, room)
         });
-        let floor = platter.max_y() - on(metrics.under());
+        let floor = platter.max_y() - on.pixel(metrics.under());
         // At rest every pixel of the art has one of its own.
         let still = (side - rest).abs() < 1e-6;
-        let snap = |v: f64| if still { on(v) } else { v };
+        let snap = |v: f64| if still { on.pixel(v) } else { v };
         let place = rect(snap(x - side / 2.), snap(floor - side) - up, side, side);
         if let Some(art) = &self.face.art {
             let picture = art.at(at.scale);
-            let ids = (Rc::as_ptr(picture) as usize, 0);
-            if layers.drawn != Some(ids) {
-                layers.drawn = Some(ids);
+            let id = Rc::as_ptr(picture) as usize;
+            if layers.drawn != Some(id) {
+                layers.drawn = Some(id);
                 layers.art.set_contents(Contents::Image {
                     data: picture.clone(),
                     tint: None,
@@ -490,32 +542,41 @@ impl Tile {
                 color: Color::BLACK,
                 opacity: 0.2,
                 radius: 2. * at.scale,
-                offset: point(0., 1. * at.scale),
+                offset: point(0., at.scale),
                 placement: ShadowPlacement::Around,
             });
         }
         if let Kind::Window { size, badge } = &self.face.kind {
-            let part = metrics.tile / 64.;
-            let most = 60. * part * at.scale * room;
-            let fit = (most / size.0).min(most / size.1);
+            let part = at.scale * room;
+            let fit = metrics.part(60.) * part / size.0.max(size.1);
             let (w, h) = (size.0 * fit, size.1 * fit);
-            let y = floor - rest * at.scale / 2. - h / 2.;
-            layers.art.set_frame(rect(on(x - w / 2.), on(y), w, h));
+            let middle = floor - rest * at.scale / 2.;
+            layers.art.set_frame(rect(on.pixel(x - w / 2.), on.pixel(middle - h / 2.), w, h));
             layers.art.set_background(Color::BLACK);
-            layers.art.set_compositing_mode(CompositingMode::DestinationOut);
-            let small = 19. * part * at.scale * room;
+            layers
+                .art
+                .set_compositing_mode(CompositingMode::DestinationOut);
+            // It has the lower right corner of the square that the window was fitted into.
+            let small = metrics.part(19.5) * part;
+            let corner = metrics.part(29.) * part;
             layers.badge.set_hidden(false);
-            layers.badge.set_frame(rect(x + w / 2. - small, y + h - small + 4., small, small));
+            layers
+                .badge
+                .set_frame(rect(x + corner - small, middle + corner - small, small, small));
             layers.badge.set_contents(Contents::Image {
                 data: badge.small.clone(),
                 tint: None,
             });
         }
-        layers.shade.set_opacity(self.shade.value.clamp(0., 1.) * motion::PRESSED);
-        let dot = 4. * (metrics.tile / 64.).max(0.75);
-        let y = platter.max_y() - 6. * metrics.tile / 64.;
-        layers.dot.set_hidden(!self.face.runs);
-        layers.dot.set_background(DOT_COLOR);
+        let dark = if pressed { motion::PRESSED } else { 0. };
+        layers.shade.set_hidden(!pressed);
+        layers.shade.set_opacity(dark);
+        let dot = metrics.dot();
+        let y = platter.max_y() - metrics.part(6.);
+        let shown = self.dot.value(now) * seen;
+        layers.dot.set_hidden(shown <= 0.);
+        layers.dot.set_opacity(shown);
+        glass::lightens(&layers.dot, 124.);
         layers.dot.set_corner_radius(dot / 2.);
         layers.dot.set_frame(rect(x - dot / 2., y - dot / 2., dot, dot));
     }
@@ -523,8 +584,6 @@ impl Tile {
 
 /// The corner of an icon, in parts of its side.
 const ROUND: f64 = 266.24 / 1024.;
-const LINE_COLOR: Color = rgba(1., 1., 1., 0.3);
-const DOT_COLOR: Color = rgba(1., 1., 1., 0.8);
 
 impl Render for DockView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

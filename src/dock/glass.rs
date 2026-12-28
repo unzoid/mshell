@@ -1,12 +1,12 @@
 //! The glass of the Dock: its platter, and the bubble that a name or a menu is in.
+use super::geometry::Metrics;
 use uiui::glass::{Appearance, GlassGroup, GlassMaterial, GlassShape, GlassVariant};
 use uiui_render::{
+    color::ColorMatrix,
+    filter::Filter,
     geometry::{Affine, Rect, point, rect, size},
-    layer::Layer,
+    layer::{CornerCurve, Layer},
 };
-
-/// The corner of the platter with tiles of 64 points.
-const ROUND: f64 = 26.;
 
 pub struct Platter {
     group: GlassGroup,
@@ -23,22 +23,43 @@ impl Platter {
         self.group.layer()
     }
 
-    pub fn set(&self, place: Rect, scale: f64) {
-        let high = place.size.height;
+    pub fn set(&self, place: Rect, metrics: Metrics, scale: f64) {
         self.group.set_display_scale(scale);
-        self.group.set_material(platter(high, scale));
+        self.group.set_material(platter(place.size.height, scale));
         self.group
-            .set_shapes([GlassShape::new(place, ROUND * high / 84.)]);
+            .set_shapes([GlassShape::new(place, metrics.round())]);
     }
 }
 
+/// Clearer than the glass of a menu, and darker. How it changes colours was read from a
+/// screenshot, where the Dock lay on a smooth picture.
 fn platter(high: f64, scale: f64) -> GlassMaterial {
-    GlassMaterial::resolve(
-        GlassVariant::Regular,
-        size(high * 4., high),
-        Appearance::Dark,
-        scale,
-    )
+    let size = size(high * 4., high);
+    GlassMaterial {
+        blur_radius: 2.2,
+        fill_darken_opacity: 0.,
+        fill_normal_opacity: 0.,
+        face_white: 0.83,
+        face_black: 0.049,
+        face_saturation: 1.17,
+        face_max_luminance: 1.,
+        bleed_opacity: 0.,
+        ..GlassMaterial::resolve(GlassVariant::Regular, size, Appearance::Dark, scale)
+    }
+}
+
+/// Lets a layer lighten what is below it, by `gray` of 255.
+pub fn lightens(layer: &Layer, gray: f32) {
+    let mut matrix = ColorMatrix::IDENTITY;
+    for row in 0..3 {
+        matrix.0[row * 5 + 4] = gray / 255.;
+    }
+    layer.set_background(uiui_render::color::Color::WHITE);
+    layer.set_filters(vec![Filter::VibrantColorMatrix {
+        matrix,
+        clamp_limit: 1.,
+        preserves_hue: false,
+    }]);
 }
 
 /// Glass with a small tail that points down to what it belongs to.
@@ -46,7 +67,7 @@ pub struct Bubble {
     group: GlassGroup,
 }
 
-/// What a bubble looks like, in points.
+/// What the tail of a bubble looks like, in points.
 #[derive(Clone, Copy, Debug)]
 pub struct Tail {
     /// How far it goes below the edge.
@@ -69,11 +90,17 @@ impl Bubble {
     }
 
     /// `place` is that without the tail, whose tip is at `at`.
-    pub fn set(&self, place: Rect, round: f64, at: f64, tail: Tail, material: GlassMaterial, scale: f64) {
+    pub fn set(
+        &self,
+        (place, round): (Rect, f64),
+        (at, tail): (f64, Tail),
+        material: GlassMaterial,
+        scale: f64,
+    ) {
         self.group.set_display_scale(scale);
         self.group.set_material(material);
         self.group.set_smoothness(tail.soft);
-        // A square on its corner. The round corner is nearer to its middle than a sharp one.
+        // A square on its corner. A round corner ends nearer to the middle than a sharp one.
         let lost = tail.tip * (std::f64::consts::SQRT_2 - 1.);
         let reach = tail.high * 1.6;
         let side = (reach + lost) * std::f64::consts::SQRT_2;
@@ -82,7 +109,7 @@ impl Bubble {
         self.group.set_shapes([
             GlassShape::new(place, round),
             GlassShape {
-                corner_curve: uiui_render::layer::CornerCurve::Circular,
+                corner_curve: CornerCurve::Circular,
                 ..GlassShape::new(square, tail.tip)
             },
         ]);
@@ -92,7 +119,7 @@ impl Bubble {
     }
 }
 
-/// The layers behind the shapes of a group, which can be turned as the shapes themselves can't.
+/// The layers of the shapes of a group. They can be turned, which the group itself has no way for.
 fn shapes(group: &GlassGroup) -> Vec<Layer> {
     let first = |own: &Layer| own.sublayers().into_iter().next();
     first(group.layer())

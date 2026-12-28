@@ -9,7 +9,11 @@ use gpui::{
     size,
 };
 use icon_looks::{Icon, Look};
-use std::{path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use tiny_skia::Pixmap;
 use uiui_render::{
     geometry::rect,
@@ -77,9 +81,9 @@ impl Film {
         }
     }
 
-    pub fn set(&mut self, act: impl FnOnce(&mut DockView)) {
+    pub fn set(&mut self, act: impl FnOnce(&mut DockView, Instant)) {
         self.dock.clone().update(&mut self.cx, |dock, cx| {
-            act(dock);
+            act(dock, cx.background_executor().now());
             cx.notify();
         });
         self.cx.run_until_parked_with_frame();
@@ -108,7 +112,7 @@ impl Film {
         let side = |own: f64| (own * f64::from(self.scale)).round() as u32;
         let small = side(self.metrics.art()).max(1);
         let small = icon.draw(look, small).art;
-        let large = icon.draw(look, side(self.metrics.large * 52. / 64.)).art;
+        let large = icon.draw(look, side(self.metrics.large_art())).art;
         Art::new(&small, Some(&large))
     }
 
@@ -173,12 +177,12 @@ fn film_dock_on_grounds() {
         };
         let mut film = Film::new(&picture, REST);
         let sample = film.sample(Look::Default);
-        film.set(|dock| dock.show(sample));
+        film.set(|dock, now| dock.show(sample, now));
         film.pass(50);
         film.keep(&format!("{ground}-rest"));
-        film.set(|dock| {
+        film.set(|dock, now| {
             let place = dock.place(&Key::App("T3_Code_Nightly".into())).unwrap();
-            dock.point(Some(place.0));
+            dock.point(Some(place.0), now);
         });
         film.pass(600);
         film.keep(&format!("{ground}-label"));

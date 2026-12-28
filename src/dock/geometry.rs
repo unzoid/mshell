@@ -1,59 +1,81 @@
 //! Where everything in the Dock is, in points. `x` counts from the middle of the resting Dock.
-//! Measured on macOS 27 with tiles of 64 points. All of it grows and shrinks with the tiles.
-use std::f64::consts::PI;
+//! The numbers are those of the Dock of macOS 27, which measures everything by the tiles.
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
-/// The tile size that everything was measured at.
-const MEASURED: f64 = 64.;
-/// From the middle of an icon to that of the next one.
-const CELL: f64 = 68.;
-const ART: f64 = 52.;
-/// Before the first cell and after the last one.
-const PAD: f64 = 8.;
-const HIGH: f64 = 84.;
-/// From the bottom of the glass to that of the icons.
-const UNDER: f64 = 16.;
-/// What the line takes, on top of the cells beside it.
-const LINE: f64 = 30.;
+/// Around the picture of a tile, on every side.
+const INSET: f64 = 2.;
+/// How much of its picture an icon fills. The rest is the room around it.
+const FILLS: f64 = 52. / 64.;
 
 /// How large the Dock is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
-    /// The tile size that macOS calls `tilesize`. Its icon is a little smaller.
+    /// The tile size that macOS calls `tilesize`.
     pub tile: f64,
     /// How large a tile gets below the pointer. The same as `tile` without magnification.
     pub large: f64,
 }
 
 impl Metrics {
-    fn part(self) -> f64 {
-        self.tile / MEASURED
+    /// How large something is that has `own` points with tiles of 64.
+    pub fn part(self, own: f64) -> f64 {
+        own * self.tile / 64.
     }
+    /// From the middle of an icon to that of the next one.
     pub fn cell(self) -> f64 {
-        CELL * self.part()
+        self.tile + 2. * INSET
     }
     pub fn art(self) -> f64 {
-        ART * self.part()
+        self.tile * FILLS
     }
+    /// How large an icon is that has all of its magnification.
+    pub fn large_art(self) -> f64 {
+        self.large.max(self.tile) * FILLS
+    }
+    /// Of the glass.
     pub fn high(self) -> f64 {
-        HIGH * self.part()
+        self.cell() + 2. * self.pad()
     }
+    /// From the bottom of the glass to that of the icons.
     pub fn under(self) -> f64 {
-        UNDER * self.part()
+        (self.high() - self.art()) / 2.
     }
+    /// What the line takes, on top of the cells beside it.
     pub fn line(self) -> f64 {
-        LINE * self.part()
+        self.part(30.)
     }
+    pub fn line_high(self) -> f64 {
+        self.high() - 2. * (self.high() / 8.).ceil()
+    }
+    /// Before the first cell and after the last one.
     pub fn pad(self) -> f64 {
-        PAD * self.part()
+        self.part(8.)
+    }
+    pub fn dot(self) -> f64 {
+        if self.cell() < 33. { 3. } else { 4. }
+    }
+    /// The corner of the glass. A Mac has these steps too.
+    pub fn round(self) -> f64 {
+        let own: f64 = match self.tile as u32 {
+            0..32 => 12.,
+            32..48 => 15.,
+            48..64 => 22.,
+            64..128 => 28.,
+            _ => 48.,
+        };
+        own.min(self.high() / 2.)
     }
 
     /// Smaller tiles if so many cells and lines need more than `room`.
     pub fn fit(self, cells: f64, lines: f64, room: f64) -> Self {
-        let need = cells * self.cell() + lines * self.line() + 2. * self.pad();
-        let part = (room / need).min(1.);
+        let need = |own: &Self| cells * own.cell() + lines * own.line() + 2. * own.pad();
+        let mut own = self;
+        while need(&own) > room && own.tile > 16. {
+            own.tile = (own.tile - 1.).floor();
+        }
         Self {
-            tile: self.tile * part,
-            large: self.large.max(self.tile * part),
+            large: if self.large > self.tile { self.large } else { own.tile },
+            ..own
         }
     }
 }
@@ -84,50 +106,51 @@ pub struct Row {
 /// Lays out what is `widths` wide at rest.
 pub fn row(widths: &[f64], metrics: Metrics, lens: Option<Lens>) -> Row {
     let pad = metrics.pad();
-    let total = widths.iter().sum::<f64>() + 2. * pad;
-    let far = REACH * metrics.cell();
-    let more = (metrics.large / metrics.tile - 1.).max(0.);
-    // How far something is moved away from the pointer: all that grew in between.
-    let to = |x: f64| match lens {
-        Some(lens) => x + more * lens.strength * grown(x - lens.at, far),
-        None => x,
-    };
+    let total = widths.iter().sum::<f64>();
+    let to = |x: f64| lens.map_or(x, |lens| lens.moves(x, metrics));
     let mut x = -total / 2.;
-    let left = to(x);
-    x += pad;
+    let (left, right) = (to(x) - pad, to(-x) + pad);
     let places = widths
         .iter()
         .map(|&wide| {
             let (from, until) = (to(x), to(x + wide));
             x += wide;
+            // The room around the picture doesn't grow.
+            let grown = until - from - wide;
             Place {
                 middle: (from + until) / 2.,
-                scale: if wide > 0. { (until - from) / wide } else { 1. },
+                scale: 1. + grown / metrics.tile,
             }
         })
         .collect();
     Row {
         places,
         left,
-        right: to(x + pad),
+        right,
     }
 }
 
-/// How many cells away from the pointer something still grows.
-const REACH: f64 = 2.5;
+/// How many cells away from the pointer something still moves on.
+const REACH: f64 = 3.;
 
-/// The integral of the bell that magnification follows, from the pointer to `x`.
-fn grown(x: f64, far: f64) -> f64 {
-    let x = x.clamp(-far, far);
-    // cos² of a half turn is 1 at the pointer and 0, without an edge, where it ends.
-    x / 2. + far / (2. * PI) * (PI * x / far).sin()
+impl Lens {
+    /// Where something goes that is at `x` without a lens.
+    fn moves(self, x: f64, metrics: Metrics) -> f64 {
+        let cell = metrics.cell();
+        let far = REACH * cell;
+        let more = metrics.large - metrics.tile;
+        // So much that the tile right below the pointer is as large as it was asked to be.
+        let most = more / (2. * (FRAC_PI_4 * cell / far).sin());
+        let part = ((x - self.at) / far).clamp(-1., 1.);
+        x + self.strength * most * (FRAC_PI_2 * part).sin()
+    }
 }
 
 impl Row {
     /// What is at `x`.
-    pub fn at(&self, x: f64, widths: &[f64]) -> Option<usize> {
+    pub fn at(&self, x: f64, widths: &[f64], metrics: Metrics) -> Option<usize> {
         self.places.iter().zip(widths).position(|(place, wide)| {
-            let half = wide * place.scale / 2.;
+            let half = (wide + (place.scale - 1.) * metrics.tile) / 2.;
             (place.middle - half..place.middle + half).contains(&x)
         })
     }
@@ -158,16 +181,37 @@ mod tests {
     }
 
     #[test]
-    fn what_is_below_the_pointer_stays_there_and_is_as_large_as_asked() {
+    fn it_magnifies_as_on_a_mac() {
+        // The distance of a tile from the pointer, where it goes, and how large it gets.
+        for (from, to, large) in [
+            (0., 0., 128.),
+            (34., 64.91, 125.82),
+            (68., 127.71, 119.43),
+            (136., 239.43, 96.),
+            (204., 325.53, 68.21),
+            (238., 361.64, 64.),
+        ] {
+            let widths = [68.; 21];
+            let lens = Some(Lens {
+                at: -from,
+                strength: 1.,
+            });
+            let own = row(&widths, MAGNIFIES, lens).places[10];
+            assert!((own.middle + from - to).abs() < 0.01, "{own:?} at {from}");
+            assert!((own.scale * 64. - large).abs() < 0.01, "{own:?} at {from}");
+        }
+    }
+
+    #[test]
+    fn what_is_below_the_pointer_stays_there() {
         let widths = [68.; 9];
         for at in [-150., 0., 33., 210.] {
             let lens = Some(Lens { at, strength: 1. });
             let row = row(&widths, MAGNIFIES, lens);
-            let own = row.at(at, &widths).unwrap();
             let rest = super::row(&widths, MAGNIFIES, None);
-            assert_eq!(rest.at(at, &widths), Some(own), "at {at}");
-            assert!((1.85..2.).contains(&row.places[own].scale));
-            assert!(row.places.windows(2).all(|pair| pair[0].middle < pair[1].middle));
+            assert_eq!(row.at(at, &widths, MAGNIFIES), rest.at(at, &widths, MAGNIFIES));
+            let mut pairs = row.places.windows(2);
+            assert!(pairs.all(|pair| pair[0].middle < pair[1].middle));
         }
     }
 
@@ -175,7 +219,7 @@ mod tests {
     fn it_shrinks_to_the_screen() {
         let small = REST.fit(40., 1., 1440.);
         let need = 40. * small.cell() + small.line() + 2. * small.pad();
-        assert!((need - 1440.).abs() < 1e-9);
+        assert!(need <= 1440. && small.tile > 28., "{small:?}");
         assert_eq!(REST.fit(9., 1., 1440.), REST);
     }
 }
