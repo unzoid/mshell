@@ -9,6 +9,7 @@ use crate::{
     overlay::{FrameSource, StaticBackdrop},
     paint::{self, Fonts},
     prefs, reference,
+    rightclick::{ASKED, Clicks},
     spotlight::{self, Spotlight, SpotlightAnchor, SpotlightConfig, SpotlightShellAction},
     stage::{self, LiveSpec, MorphSpec, Stage, StageConfig},
     system::{self, Command, Worker},
@@ -48,7 +49,8 @@ const SPOTLIGHT_VISIBILITY: u32 = WM_APP + 8;
 const SPOTLIGHT_ACTION: u32 = WM_APP + 9;
 const SPOTLIGHT_OPEN_INITIAL: u32 = WM_APP + 10;
 const SPOTLIGHT_HIDE: u32 = WM_APP + 11;
-const _: () = assert!(SPOTLIGHT_HIDE < appbar::NOTIFY);
+const CLICKS: u32 = WM_APP + 12;
+const _: () = assert!(CLICKS < appbar::NOTIFY);
 
 const HOTKEY_SPOTLIGHT: i32 = 1;
 
@@ -235,6 +237,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 | SPOTLIGHT_OPEN_INITIAL
                 | SPOTLIGHT_HIDE
                 | prefs::CHANGED
+                | CLICKS
         );
         if handled {
             let mut action_to_run: Option<(HWND, Action)> = None;
@@ -313,7 +316,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             rt.shell.dismiss_spotlight()
                         }
                         SPOTLIGHT_OPEN_INITIAL => {
-                            rt.shell.open_spotlight(true)?;
+                            rt.shell.open_spotlight(false)?;
                         }
                         RESIZE if !rt.demo => {
                             rt.shell.state.focus(None);
@@ -322,6 +325,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             rt.shell.bar = None;
                             rt.shell.layout_changed(false)?;
                             rt.shell.reposition_spotlight()?;
+                        }
+                        CLICKS if w.0 == ASKED && rt.shell.clicks.is_some() => {
+                            rt.shell.open_spotlight(true)?
+                        }
+                        CLICKS => rt.shell.hear_click(w.0),
+                        WM_TIMER if w.0 == CLICKS as usize => {
+                            if let Some(clicks) = &rt.shell.clicks {
+                                clicks.watch();
+                            }
                         }
                         WM_TIMER if w.0 == REST => {
                             let _ = KillTimer(Some(hwnd), REST);
@@ -429,6 +441,7 @@ struct Shell {
     fonts: Fonts,
     bar: Option<Layer>,
     stage: Stage,
+    clicks: Option<Clicks>,
     spotlight: Option<Spotlight>,
     spotlight_last_dismiss: Option<Instant>,
     host: Host,
@@ -548,6 +561,7 @@ impl Shell {
         let mut this = Self {
             host,
             stage,
+            clicks: None,
             spotlight,
             spotlight_last_dismiss: None,
             hwnd,
@@ -579,8 +593,27 @@ impl Shell {
             prefs::listen(hwnd);
         }
         this.watch_backdrop();
+        if !demo && !verify && preview_height.is_none() {
+            this.replace_menus(prefs::get().right_click);
+        }
         this.layout_changed(false)?;
         Ok(this)
+    }
+
+    fn replace_menus(&mut self, enabled: bool) {
+        if !enabled {
+            self.clicks = None;
+        } else if self.clicks.is_none() {
+            self.clicks = Clicks::new(self.stage.app(), self.hwnd, CLICKS)
+                .inspect_err(|err| eprintln!("Windows keeps its menus: {err}"))
+                .ok();
+        }
+    }
+
+    fn hear_click(&self, w: usize) {
+        if let (Some(clicks), Host::Desktop { backdrop }) = (&self.clicks, &self.host) {
+            clicks.hear(w, backdrop.as_deref(), self.spotlight.is_some());
+        }
     }
 
     fn max_overlay_size(&self) -> (i32, i32) {
@@ -639,6 +672,7 @@ impl Shell {
         if let Some(spotlight) = &self.spotlight {
             spotlight.look_again();
         }
+        self.replace_menus(prefs::get().right_click);
         crate::appearance::renew(self.stage.app());
     }
 
@@ -712,7 +746,7 @@ impl Shell {
         }
     }
 
-    fn open_spotlight(&mut self, focus: bool) -> Result<()> {
+    fn open_spotlight(&mut self, chat: bool) -> Result<()> {
         if self.spotlight.is_none() {
             return Ok(());
         }
@@ -726,8 +760,10 @@ impl Shell {
         let anchor = self.spotlight_anchor();
         self.prepare_spotlight_backdrop(anchor, true);
         if let Some(spotlight) = &self.spotlight {
-            spotlight.show(anchor)?;
-            if focus {
+            if chat {
+                spotlight.show_chat(anchor)?;
+            } else {
+                spotlight.show(anchor)?;
                 unsafe {
                     let _ = SetForegroundWindow(spotlight.hwnd());
                 }
@@ -771,7 +807,7 @@ impl Shell {
         {
             return Ok(());
         }
-        self.open_spotlight(true)
+        self.open_spotlight(false)
     }
 
     fn reposition_spotlight(&self) -> Result<()> {

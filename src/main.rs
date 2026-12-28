@@ -17,6 +17,7 @@ mod overlay;
 mod paint;
 mod prefs;
 mod reference;
+mod rightclick;
 mod spotlight;
 mod stage;
 mod switches;
@@ -25,6 +26,9 @@ mod taskbar;
 mod widgets;
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some("--rightclick-helper".as_ref()) {
+        return rightclick::helper();
+    }
     let mut mode = "";
     let mut macbook = true;
     let mut reserve = false;
@@ -43,6 +47,7 @@ fn main() -> anyhow::Result<()> {
             "--compact" => macbook = false,
             "--reserve" => reserve = true,
             "--no-dock" => with_dock = false,
+            "--rightclick-probe" => return rightclick::probe(args.next().unwrap_or_default()),
             "--guard" => return Ok(guard::wait()?),
             "--spotlight" => open_spotlight = true,
             "--render" | "--demo" | "--verify" if mode.is_empty() => {

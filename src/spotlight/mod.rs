@@ -35,8 +35,8 @@ use windows::Win32::{
         Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
             GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SW_HIDE, SW_SHOW,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-            SetWindowPos, ShowWindow,
+            SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow,
         },
     },
 };
@@ -278,6 +278,14 @@ impl Spotlight {
 
     /// Show and focus Spotlight at `anchor`.
     pub fn show(&self, anchor: SpotlightAnchor) -> Result<()> {
+        self.present(anchor, false)
+    }
+
+    pub fn show_chat(&self, anchor: SpotlightAnchor) -> Result<()> {
+        self.present(anchor, true)
+    }
+
+    fn present(&self, anchor: SpotlightAnchor, chat: bool) -> Result<()> {
         let was_open = self.open_flag.swap(true, Ordering::AcqRel);
 
         // Capture the active foreground window right before Spotlight takes focus
@@ -300,15 +308,29 @@ impl Spotlight {
 
         unsafe {
             let z = if self.topmost { HWND_TOPMOST } else { HWND_TOP };
-            let _ = overlay::put(self.hwnd, Some(z), anchor.place(), SWP_FRAMECHANGED);
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(Some(self.hwnd));
+            if chat {
+                let _ = overlay::put(
+                    self.hwnd,
+                    Some(z),
+                    anchor.place(),
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = overlay::put(self.hwnd, Some(z), anchor.place(), SWP_FRAMECHANGED);
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(Some(self.hwnd));
+            }
         }
 
         let _ = self.app.try_update(|app| {
             let _ = self.window.update(app, |view, win, cx| {
-                view.open_spotlight(anchor, win, cx);
+                if chat {
+                    view.open_chat(anchor, win, cx);
+                } else {
+                    view.open_spotlight(anchor, win, cx);
+                }
             });
         });
 

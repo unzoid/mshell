@@ -445,6 +445,10 @@ impl SpotlightView {
         let choice = Choice::load();
         let focus = cx.focus_handle();
         let activation_sub = cx.observe_window_activation(window, |this, win, cx| {
+            if this.is_open && win.is_window_active() && matches!(this.siri, SiriPhase::Chat { .. })
+            {
+                this.focus.focus(win, cx);
+            }
             if this.is_open
                 && !win.is_window_active()
                 && this.opened_at.elapsed() > Duration::from_millis(220)
@@ -535,6 +539,22 @@ impl SpotlightView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepare(anchor, cx);
+        self.focus.focus(window, cx);
+        window.refresh();
+    }
+
+    pub(super) fn open_chat(
+        &mut self,
+        anchor: SpotlightAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare(anchor, cx);
+        self.start_siri(String::new(), window, cx);
+    }
+
+    fn prepare(&mut self, anchor: SpotlightAnchor, cx: &mut Context<Self>) {
         self.anchor = anchor;
         self.scale = anchor.scale.max(0.5);
         self.is_open = true;
@@ -572,9 +592,7 @@ impl SpotlightView {
             self.motion
                 .set_primary_target(PILL_W, PILL_H, PILL_R, 0.31, 0.94);
         }
-        self.focus.focus(window, cx);
         cx.notify();
-        window.refresh();
     }
 
     pub fn update_anchor(
