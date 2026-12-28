@@ -6,10 +6,11 @@ use crate::{
     live,
     menu::*,
     motion,
+    overlay::{FrameSource, StaticBackdrop},
     paint::{self, Fonts},
     reference,
     spotlight::{self, Spotlight, SpotlightAnchor, SpotlightConfig, SpotlightShellAction},
-    stage::{self, FrameSource, LiveSpec, MorphSpec, Stage, StageConfig, StaticBackdrop},
+    stage::{self, LiveSpec, MorphSpec, Stage, StageConfig},
     system::{self, Command, Worker},
 };
 use anyhow::{Result, bail, ensure};
@@ -585,7 +586,6 @@ impl Shell {
     }
 
     fn watch_backdrop(&mut self) {
-        let (w, h) = self.max_overlay_size();
         let hidden = self.hidden_hwnds();
         if let Host::Desktop { backdrop } = &mut self.host {
             let hwnd_raw = self.hwnd.0 as usize;
@@ -597,11 +597,12 @@ impl Shell {
                     LPARAM(0),
                 );
             });
-            *backdrop = BackdropEngine::spawn(w, h, wakeup)
+            *backdrop = BackdropEngine::spawn(wakeup)
                 .inspect_err(|e| eprintln!("Live refraction is unavailable: {e}"))
                 .ok();
             if let Some(engine) = backdrop.as_ref() {
                 engine.set_hidden(&hidden);
+                engine.begin_at(false);
                 let feed: Arc<dyn FrameSource> = engine.feed();
                 self.stage.set_backdrop(Some(feed.clone()));
                 if let Some(spotlight) = &self.spotlight {

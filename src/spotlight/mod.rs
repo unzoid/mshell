@@ -15,7 +15,10 @@ pub mod ui;
 pub mod win_ops;
 pub mod window_mgmt;
 
-use crate::stage::{FrameSource, Stage, StageBelow};
+use crate::{
+    overlay::{FrameSource, StageBelow},
+    stage::Stage,
+};
 use anyhow::{Context as _, Result};
 use gpui::{AsyncApp, WindowHandle};
 use std::{

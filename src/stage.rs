@@ -9,6 +9,7 @@ use crate::{
     glass, live,
     menu::Menu,
     motion::{self, Curve},
+    overlay::{FrameSource, StageBelow},
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
@@ -19,10 +20,7 @@ use gpui::{
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tiny_skia::Pixmap;
@@ -31,7 +29,6 @@ use uiui::{
     glass::{Appearance, GlassGroup, GlassMaterial, GlassShape, GlassVariant},
 };
 use uiui_render::{
-    Below, Light,
     color::{Color, ColorMatrix, rgba},
     filter::Filter,
     geometry::{point as upoint, rect, size as usize_},
@@ -44,13 +41,7 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::Gdi::{InvalidateRect, UpdateWindow},
-        Graphics::{
-            Direct3D11::{
-                D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-            },
-            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-        },
+        Graphics::Direct3D11::ID3D11Device,
         UI::WindowsAndMessaging::{
             FindWindowW, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW,
             HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
@@ -62,103 +53,6 @@ use windows::{
     },
     core::HSTRING,
 };
-
-/// Supplies tightly-packed BGRA8 backdrop pixels (4 bytes/pixel) aligned 1:1
-/// with the stage overlay window's physical pixels.
-pub trait FrameSource: Send + Sync + 'static {
-    /// Monotonically increasing generation counter (`0` means no frame yet).
-    fn latest_gen(&self) -> u64;
-    /// Invokes `f(width, height, generation, bgra_bytes)` with the latest frame.
-    #[allow(clippy::type_complexity)]
-    fn with_latest(&self, f: &mut dyn FnMut(u32, u32, u64, &[u8]));
-}
-
-/// Static BGRA backdrop source for Preview (`--demo`) mode.
-pub struct StaticBackdrop {
-    generation: AtomicU64,
-    inner: Mutex<StaticBuf>,
-}
-
-struct StaticBuf {
-    width: u32,
-    height: u32,
-    generation: u64,
-    bgra: Vec<u8>,
-}
-
-impl StaticBackdrop {
-    pub fn new(width: u32, height: u32, pixels: &Pixmap) -> Self {
-        let this = Self {
-            generation: AtomicU64::new(0),
-            inner: Mutex::new(StaticBuf {
-                width: 0,
-                height: 0,
-                generation: 0,
-                bgra: Vec::new(),
-            }),
-        };
-        this.set_region(pixels, 0, 0, width, height);
-        this
-    }
-
-    /// Crop and edge-clamp a region from an RGBA `Pixmap` into a reusable BGRA
-    /// buffer, bumping the generation counter.
-    pub fn set_region(&self, pixels: &Pixmap, left: i32, top: i32, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        let mut guard = self.inner.lock().unwrap();
-        let bytes = width as usize * height as usize * 4;
-        guard.bgra.resize(bytes, 0);
-        let src = pixels.data().as_chunks::<4>().0;
-        let (sw, sh) = (pixels.width() as i32, pixels.height() as i32);
-        let (w, h) = (width as i32, height as i32);
-        let inside = left.clamp(0, sw - 1)..(left + w).clamp(1, sw);
-        let start = (inside.start - left).clamp(0, w - 1) as usize;
-        let n = inside.len().min(w as usize - start);
-
-        for y in 0..h {
-            let from = (y + top).clamp(0, sh - 1) as usize * sw as usize;
-            let line = &src[from..from + sw as usize];
-            let dst_row = &mut guard.bgra
-                [y as usize * width as usize * 4..(y as usize + 1) * width as usize * 4];
-            let dst = dst_row.as_chunks_mut::<4>().0;
-
-            let first = line[inside.start as usize];
-            let first_bgra = [first[2], first[1], first[0], 255];
-            dst[..start].fill(first_bgra);
-
-            for (d, s) in dst[start..start + n]
-                .iter_mut()
-                .zip(&line[inside.start as usize..inside.start as usize + n])
-            {
-                *d = [s[2], s[1], s[0], 255];
-            }
-
-            let last = line[inside.end as usize - 1];
-            let last_bgra = [last[2], last[1], last[0], 255];
-            dst[start + n..].fill(last_bgra);
-        }
-
-        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        guard.width = width;
-        guard.height = height;
-        guard.generation = next_gen;
-    }
-}
-
-impl FrameSource for StaticBackdrop {
-    fn latest_gen(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    fn with_latest(&self, f: &mut dyn FnMut(u32, u32, u64, &[u8])) {
-        let guard = self.inner.lock().unwrap();
-        if guard.generation > 0 && guard.width > 0 && guard.height > 0 {
-            f(guard.width, guard.height, guard.generation, &guard.bgra);
-        }
-    }
-}
 
 pub struct StageConfig {
     /// True for Desktop mode (`WS_EX_TOPMOST`), false for Preview mode (owned non-topmost).
@@ -206,135 +100,6 @@ pub struct MorphSpec {
     pub wide: bool,
     /// Invoked on the UI thread when the morph finishes, with `(frames_rendered, elapsed_secs)`.
     pub on_done: Option<Box<dyn FnOnce(u32, f32)>>,
-}
-
-/// Persistent GPU `uiui_render::Below` bridge backed by a single reused
-/// `D3D11_USAGE_DEFAULT` `ID3D11Texture2D` (zero staging textures, zero per-frame allocations).
-pub(crate) struct StageBelow {
-    device: RefCell<Option<ID3D11Device>>,
-    context: RefCell<Option<ID3D11DeviceContext>>,
-    source: RefCell<Option<Arc<dyn FrameSource>>>,
-    texture: RefCell<Option<(u32, u32, ID3D11Texture2D)>>,
-    uploaded_gen: Cell<u64>,
-    version: Cell<u32>,
-}
-
-impl StageBelow {
-    pub(crate) fn new() -> Self {
-        Self {
-            device: RefCell::new(None),
-            context: RefCell::new(None),
-            source: RefCell::new(None),
-            texture: RefCell::new(None),
-            uploaded_gen: Cell::new(0),
-            version: Cell::new(0),
-        }
-    }
-
-    pub(crate) fn device(&self) -> Option<ID3D11Device> {
-        self.device.borrow().clone()
-    }
-
-    pub(crate) fn set_source(&self, source: Option<Arc<dyn FrameSource>>) {
-        *self.source.borrow_mut() = source;
-        self.uploaded_gen.set(0);
-    }
-
-    pub(crate) fn release_texture(&self) {
-        self.texture.borrow_mut().take();
-        self.uploaded_gen.set(0);
-    }
-
-    /// Release every D3D11 COM pointer held by `StageBelow` so nothing survives
-    /// into `LdrShutdownProcess` TLS teardown.
-    pub(crate) fn clear_gpu(&self) {
-        self.texture.borrow_mut().take();
-        self.context.borrow_mut().take();
-        self.device.borrow_mut().take();
-        self.source.borrow_mut().take();
-        self.uploaded_gen.set(0);
-    }
-}
-
-impl Below for StageBelow {
-    fn newest(&self, device: &ID3D11Device) -> Option<(u32, Light)> {
-        if self.device.borrow().is_none() {
-            *self.device.borrow_mut() = Some(device.clone());
-            if let Ok(ctx) = unsafe { device.GetImmediateContext() } {
-                *self.context.borrow_mut() = Some(ctx);
-            }
-        }
-        let src = self.source.borrow().clone()?;
-        let generation = src.latest_gen();
-        if generation == 0 {
-            return None;
-        }
-        if generation != self.uploaded_gen.get() {
-            let mut updated = false;
-            src.with_latest(&mut |w, h, g, bgra| {
-                let needed = w as usize * h as usize * 4;
-                if w == 0 || h == 0 || bgra.len() < needed {
-                    return;
-                }
-                let mut slot = self.texture.borrow_mut();
-                let needs_new = slot.as_ref().is_none_or(|(tw, th, _)| *tw != w || *th != h);
-                if needs_new {
-                    let desc = D3D11_TEXTURE2D_DESC {
-                        Width: w,
-                        Height: h,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                        CPUAccessFlags: 0,
-                        MiscFlags: 0,
-                    };
-                    let init = D3D11_SUBRESOURCE_DATA {
-                        pSysMem: bgra.as_ptr().cast(),
-                        SysMemPitch: w * 4,
-                        SysMemSlicePitch: 0,
-                    };
-                    let mut tex = None;
-                    if unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.is_ok()
-                        && let Some(tex) = tex
-                    {
-                        *slot = Some((w, h, tex));
-                        updated = true;
-                    }
-                } else if let Some((_, _, tex)) = slot.as_ref()
-                    && let Some(ctx) = self.context.borrow().as_ref()
-                {
-                    unsafe {
-                        ctx.UpdateSubresource(tex, 0, None, bgra.as_ptr().cast(), w * 4, 0);
-                    }
-                    updated = true;
-                }
-                if updated {
-                    self.uploaded_gen.set(g);
-                }
-            });
-            if updated {
-                let next = self.version.get().wrapping_add(1).max(1);
-                self.version.set(next);
-            }
-        }
-        self.texture.borrow().as_ref()?;
-        Some((self.version.get(), Light::Screen))
-    }
-
-    fn read(&self, with: &mut dyn FnMut(&ID3D11Texture2D)) -> bool {
-        if let Some((_, _, tex)) = self.texture.borrow().as_ref() {
-            with(tex);
-            true
-        } else {
-            false
-        }
-    }
 }
 
 /// Convert an RGBA `Pixmap` into premultiplied BGRA `ImageData` for `uiui_render`.

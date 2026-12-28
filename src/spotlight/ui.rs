@@ -28,7 +28,7 @@ use crate::{
             working_text_alpha,
         },
     },
-    stage::StageBelow,
+    overlay::StageBelow,
 };
 use action_panel::ActionPanelState;
 use chat::Turn;
@@ -224,7 +224,7 @@ const QUERY_SIZE: f32 = 21.5;
 
 /// Inter spaced like SF in Spotlight, built by `tools/fonts.py`: a text cut for
 /// small sizes and a display cut from 17pt.
-fn register_fonts(cx: &gpui::App) -> anyhow::Result<()> {
+pub(crate) fn register_fonts(cx: &gpui::App) -> anyhow::Result<()> {
     macro_rules! face {
         ($name:literal) => {
             std::borrow::Cow::Borrowed(
@@ -239,6 +239,8 @@ fn register_fonts(cx: &gpui::App) -> anyhow::Result<()> {
         face!("GlassDisplay-Regular"),
         face!("GlassDisplay-Medium"),
         face!("GlassDisplay-SemiBold"),
+        face!("GlassMenu-Regular"),
+        face!("GlassMenu-SemiBold"),
     ])
 }
 
