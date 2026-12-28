@@ -18,17 +18,17 @@ Click a title and move across the bar to switch menus. Press and drag to select,
 The Dock follows macOS 27 in the Dark appearance. It shows the Finder, the apps you keep, what else runs, the line, minimized windows and the Trash. The first time it starts with the pins of the Windows taskbar.
 
 - Click an app to open it or bring it forward. An app that starts hops until its first window appears. Middle-click opens another window. Ctrl+click shows the app in File Explorer.
-- Right-click an app, or hold the button on it, for its menu: its windows, **Keep in Dock**, **Open at Login**, **Show in Finder**, **Hide** and **Quit**. With Alt held down Quit becomes **Force Quit**.
+- Right-click an app, or hold the button on it, for its menu: its windows, **Keep in Dock**, **Open at Login**, **Show in Finder**, **Hide** and **Quit**. With Alt held down Quit becomes **Force Quit**. An app that shares its process with another one, such as a web app of a browser, is only asked to close.
 - Drag icons to sort them. An icon that is pulled out of the Dock is no longer kept there.
 - Minimized windows fly into the Dock and show a live picture of themselves with the icon of their app. Click one to get it back.
-- Drop files on an app to open them with it, or on the Trash to delete them. **Empty Trash** asks first.
+- Drop files on an app to open them with it, or on the Trash to move them to the Recycle Bin. Windows asks first when a file can only be deleted for good, such as one on a network drive. **Empty Trash** asks first too.
 - Drag the line up or down to resize the Dock. Right-click it for hiding, magnification, the Genie or Scale effect, the Windows taskbar and the look of icons.
 
 **Icon Style** offers Default, Dark, Clear and Tinted. **Tint Color** appears while Tinted is chosen. Windows icons have no layers, so `crates/icon-looks` finds the plate and the sign in the finished picture and lights them again. Some icons come out simpler than their macOS counterparts. The gloss and tint math starts from [IconKit](https://github.com/jhao941/IconKit). Its MIT license is in `crates/icon-looks/IconKit-LICENSE.txt` and in `notices/IconKit.txt` of the portable folder.
 
 Settings are in `%LOCALAPPDATA%\Glass Shell\dock.json`. `tint` takes any color as `#rrggbb`, and `magnified_size` goes up to 128.
 
-The Dock hides while an app fills the screen, such as a game or a film. The Genie stays off while VALORANT runs. Nothing is injected into other programs. For its own animation the Dock turns off the minimize animation of Windows for open windows. A second small process waits for the end of the first one, and gives the taskbar and those animations back even after a crash.
+The Dock hides while an app fills the screen, such as a game or a film. The Genie stays off while VALORANT runs. Nothing is injected into other programs. For its own animation the Dock turns off the minimize animation of Windows for open windows. A second small process waits for the end of the first one, and gives the taskbar and those animations back even after a crash. The animations only come back once VALORANT is closed. If that second process can't start, the taskbar and the animations stay as they are.
 
 Sizes, corners, magnification and durations use the formulas of the Dock on a MacBook. The glass is fitted to 2× screenshots. How long hiding takes was not measured, and 300 ms is a guess. The Dock is always at the bottom of the primary display. Windows of programs that run as administrator can't be moved by it.
 
