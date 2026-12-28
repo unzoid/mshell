@@ -3,6 +3,7 @@ mod backdrop;
 mod composition;
 mod controls;
 mod desktop;
+mod dock;
 mod glass;
 mod ink;
 mod live;
