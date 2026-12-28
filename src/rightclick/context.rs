@@ -452,7 +452,8 @@ impl ContextMenu {
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if self.is_open() {
+        // What was chosen is carried out.
+        if self.is_open() && matches!(self.stage, Stage::Open) {
             self.leave(cx.background_executor().now(), cx);
         }
     }

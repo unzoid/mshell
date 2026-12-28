@@ -16,14 +16,19 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HWND, SetHandleInformation},
     System::{
+        Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         JobObjects::*,
         Ole::{OleInitialize, OleUninitialize},
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
         Threading::CREATE_NO_WINDOW,
     },
-    UI::{HiDpi::*, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::*,
+        Shell::{SHCreateThreadRef, SHSetInstanceExplorer, SHSetThreadRef},
+        WindowsAndMessaging::*,
+    },
 };
 
 #[derive(Serialize, Deserialize)]
@@ -68,14 +73,99 @@ pub(crate) fn helper() -> Result<()> {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
     }
+    // What a command starts must not have these, or the shell would wait for its end.
+    for own in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE] {
+        unsafe {
+            if let Ok(own) = GetStdHandle(own) {
+                let _ = SetHandleInformation(own, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+            }
+        }
+    }
+    let held = Held::new();
     let result = serve();
+    if let (Ok(true), Ok(held)) = (&result, held) {
+        held.wait();
+    }
     unsafe {
         OleUninitialize();
     }
-    result
+    result.map(|_| ())
 }
 
-fn serve() -> Result<()> {
+/// Properties and copying go on in threads of the Shell after the command returned. Some hold on to
+/// this for as long as they need the process, but Properties doesn't, and its window only comes
+/// later. So the process also stays while it has a window, and some time after that.
+struct Held {
+    own: windows::core::IUnknown,
+    count: Box<i32>,
+}
+impl Held {
+    fn new() -> Result<Self> {
+        let mut count = Box::new(0);
+        let mut own = None;
+        unsafe {
+            SHCreateThreadRef(&mut *count, &mut own)?;
+            let own = own.context("no reference")?;
+            SHSetInstanceExplorer(&own);
+            SHSetThreadRef(&own)?;
+            Ok(Self { own, count })
+        }
+    }
+
+    fn wait(self) {
+        let Self { own, count } = self;
+        unsafe {
+            SHSetInstanceExplorer(None);
+            let _ = SHSetThreadRef(None);
+            drop(own);
+            let mut last = Instant::now();
+            while last.elapsed() < REST {
+                if (&raw const *count).read_volatile() > 0 || window().is_some() {
+                    last = Instant::now();
+                }
+                MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                pump();
+            }
+        }
+    }
+}
+
+/// How long nothing has to happen before a helper that did its work ends.
+const REST: Duration = Duration::from_secs(10);
+
+/// One that this process shows to be used. Windows itself adds some that only show a state, and
+/// those never go.
+fn window() -> Option<HWND> {
+    let mut last = None;
+    while let Ok(own) = unsafe { FindWindowExW(None, last, None, None) } {
+        let mut id = 0;
+        unsafe {
+            GetWindowThreadProcessId(own, Some(&mut id));
+            let ex = WINDOW_EX_STYLE(GetWindowLongW(own, GWL_EXSTYLE) as u32);
+            if id == std::process::id()
+                && IsWindowVisible(own).as_bool()
+                && (ex & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)).0 == 0
+            {
+                return Some(own);
+            }
+        }
+        last = Some(own);
+    }
+    None
+}
+
+fn pump() {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Whether a command was carried out.
+fn serve() -> Result<bool> {
     write(std::io::stdout().lock(), &Reply::Idle)?;
     let first = read::<Request>(std::io::stdin().lock())?;
     let (send, recv) = mpsc::sync_channel(2);
@@ -101,13 +191,7 @@ fn serve() -> Result<()> {
     write(&mut output, &Reply::Menu(root))?;
     loop {
         // Keep the extension's STA responsive while the user reads the menu.
-        unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
+        pump();
         match recv.recv_timeout(Duration::from_millis(12)) {
             Ok(Request::Open(id)) => write(
                 &mut output,
@@ -119,58 +203,50 @@ fn serve() -> Result<()> {
                     ensure!(matches!(recv.recv_timeout(BRANCH)?, Request::Invoke));
                     Ok(())
                 })?;
-                return write(&mut output, &Reply::Done);
+                // The shell may have stopped listening by now.
+                let _ = write(&mut output, &Reply::Done);
+                return Ok(true);
             }
             Err(RecvTimeoutError::Timeout) => continue,
-            _ => return Ok(()),
+            _ => return Ok(false),
         }
     }
 }
 
-pub(super) struct Job(OwnedHandle);
+/// Ends a helper with the shell, also when that crashes.
+struct Job(OwnedHandle);
 impl Job {
-    pub fn new() -> Result<Self> {
+    fn new() -> Result<Self> {
         unsafe {
             let job = CreateJobObjectW(None, None)?;
             let handle = OwnedHandle::from_raw_handle(job.0);
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            let job = Self(handle);
             // Files opened through the menu must outlive the shell.
-            info.BasicLimitInformation.LimitFlags =
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            job.set(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)?;
+            Ok(job)
+        }
+    }
+
+    fn set(&self, limits: JOB_OBJECT_LIMIT) -> Result<()> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = limits;
+        unsafe {
             SetInformationJobObject(
-                job,
+                HANDLE(self.0.as_raw_handle()),
                 JobObjectExtendedLimitInformation,
                 (&raw const info).cast(),
                 size_of_val(&info) as u32,
             )?;
-            Ok(Self(handle))
         }
-    }
-
-    pub fn spawn(&self) -> Result<Helper> {
-        let child = Command::new(std::env::current_exe()?)
-            .arg("--rightclick-helper")
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let helper = Helper(Some(child));
-        unsafe {
-            AssignProcessToJobObject(
-                HANDLE(self.0.as_raw_handle()),
-                HANDLE(helper.0.as_ref().unwrap().as_raw_handle()),
-            )?;
-        }
-        Ok(helper)
+        Ok(())
     }
 }
 
 pub(crate) fn probe(kind: String) -> Result<()> {
     ensure!(super::testing());
     let start = Instant::now();
-    let job = Job::new()?;
-    let mut helper = job.spawn()?;
-    let child = helper.0.as_mut().unwrap();
+    let mut helper = Helper::spawn()?;
+    let child = helper.child.as_mut().unwrap();
     let mut input = child.stdin.take().context("stdin")?;
     let mut output = BufReader::new(child.stdout.take().context("stdout")?);
     ensure!(matches!(read::<Reply>(&mut output)?, Reply::Idle));
@@ -189,7 +265,7 @@ pub(crate) fn probe(kind: String) -> Result<()> {
         mem.WorkingSetSize
     );
     if kind == "idle" {
-        drop(job);
+        helper.job.take();
         let until = Instant::now() + Duration::from_secs(2);
         while child.try_wait()?.is_none() {
             ensure!(Instant::now() < until, "helper survived its job");
@@ -237,12 +313,13 @@ fn summary(menu: &Menu) -> String {
             Item::Line => "|".to_owned(),
             Item::Row {
                 label,
+                verb,
                 checked,
                 enabled,
                 ..
             } => {
                 format!(
-                    "{}{}{}",
+                    "{}{}{} ({verb})",
                     if *checked { "+" } else { "" },
                     if *enabled { "" } else { "-" },
                     label
@@ -370,17 +447,55 @@ enum Signal {
     Native,
 }
 
-pub(super) struct Helper(Option<Child>);
+pub(super) struct Helper {
+    child: Option<Child>,
+    job: Option<Job>,
+}
 impl Helper {
+    pub fn spawn() -> Result<Self> {
+        let job = Job::new()?;
+        let child = Command::new(std::env::current_exe()?)
+            .arg("--rightclick-helper")
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let process = HANDLE(child.as_raw_handle());
+        let helper = Self {
+            child: Some(child),
+            job: Some(job),
+        };
+        unsafe {
+            AssignProcessToJobObject(
+                HANDLE(helper.job.as_ref().unwrap().0.as_raw_handle()),
+                process,
+            )?;
+        }
+        Ok(helper)
+    }
+
+    /// From now on it ends by itself. It may be copying files or have a window open, also when the
+    /// shell is gone.
+    fn free(&mut self) {
+        if let Some(job) = self.job.take()
+            && let Err(err) = job.set(JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+        {
+            eprintln!("A command of Explorer ends with the shell: {err}");
+            // Its handle stays open for as long as the shell runs.
+            std::mem::forget(job);
+        }
+        self.child.take();
+    }
+
     pub fn alive(&mut self) -> bool {
-        self.0
+        self.child
             .as_mut()
             .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
 }
 impl Drop for Helper {
     fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
+        if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -433,7 +548,7 @@ fn drive(
     token: u64,
     mut notify: impl FnMut(Event),
 ) -> Result<End> {
-    let child = helper.0.as_mut().unwrap();
+    let child = helper.child.as_mut().unwrap();
     let mut input = child.stdin.take().context("stdin")?;
     let mut output = BufReader::new(child.stdout.take().context("stdout")?);
     let (send, recv) = mpsc::channel();
@@ -497,19 +612,22 @@ fn drive(
             });
         }
         match signal {
+            // The menu of Windows would come after the command.
+            Signal::Failed | Signal::Native if invoked => return Ok(End::Close),
             Signal::Failed | Signal::Native => return Ok(End::Native),
             Signal::Done if invoked => return Ok(End::Close),
             Signal::Confirm if choosing && !invoked => {
                 // The helper checked the selection and can now own dialogs for as long
                 // as the command takes. Never replay a verb after this point.
+                helper.free();
                 write(&mut input, &Request::Invoke)?;
-                helper.0.take();
                 // Catch an immediate error or crash. A longer call may own a modal dialog.
                 invoked = true;
                 limit = Instant::now() + BRANCH;
             }
             _ if choosing => continue,
             Signal::Ready(menu) if !offered => {
+                hook::let_go(click);
                 offered = true;
                 limit = Instant::now() + PRESENT;
                 notify(Event::Show {
@@ -576,6 +694,68 @@ mod tests {
         assert_eq!(expired(true, true), End::Native, "hung extension");
         assert_eq!(expired(true, false), End::Close, "idle popup");
     }
+    /// Opens the properties of a file and closes them. Only for a desktop that nobody sees.
+    #[test]
+    #[ignore = "opens a window, run it on a hidden desktop"]
+    fn properties_keep_the_helper() -> Result<()> {
+        use windows::core::PCSTR;
+        unsafe { OleInitialize(None)? };
+        let folder = tempfile::tempdir()?;
+        let source = view::sample(folder.path(), "file")?;
+        let held = Held::new()?;
+        let info = windows::Win32::UI::Shell::CMINVOKECOMMANDINFO {
+            cbSize: size_of::<windows::Win32::UI::Shell::CMINVOKECOMMANDINFO>() as u32,
+            fMask: windows::Win32::UI::Shell::SEE_MASK_NOASYNC,
+            lpVerb: PCSTR(c"properties".as_ptr().cast()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        unsafe {
+            let menu = CreatePopupMenu()?;
+            source
+                .context
+                .QueryContextMenu(menu, 0, 1, 0x7fff, source.flags)
+                .ok()?;
+            source.context.InvokeCommand(&info)?;
+        };
+        println!("returned after {:?}", start.elapsed());
+        let name = |own| {
+            let (mut class, mut text) = ([0; 64], [0; 64]);
+            unsafe {
+                let class_len = GetClassNameW(own, &mut class) as usize;
+                let text_len = GetWindowTextW(own, &mut text) as usize;
+                String::from_utf16_lossy(&class[..class_len])
+                    + " "
+                    + &String::from_utf16_lossy(&text[..text_len])
+            }
+        };
+        let closer = std::thread::spawn(move || {
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(100));
+                let Some(own) = window() else { continue };
+                println!("{} after {:?}", name(own), start.elapsed());
+                // Longer than it stays without one.
+                std::thread::sleep(REST + Duration::from_secs(1));
+                let still = unsafe { IsWindowVisible(own) }.as_bool();
+                while let Some(own) = window() {
+                    println!("closing {} after {:?}", name(own), start.elapsed());
+                    let _ = unsafe {
+                        PostMessageW(Some(own), WM_CLOSE, Default::default(), Default::default())
+                    };
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                return still;
+            }
+            false
+        });
+        held.wait();
+        println!("let go after {:?}", start.elapsed());
+        assert!(closer.is_finished(), "it did not wait for the window");
+        assert!(closer.join().unwrap(), "no window stayed");
+        Ok(())
+    }
+
     #[test]
     fn plain_data_roundtrip_and_bounded_pipe() {
         fn send<T: Send>() {}

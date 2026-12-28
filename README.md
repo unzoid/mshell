@@ -100,7 +100,7 @@ The choices are kept in `%LOCALAPPDATA%\Glass Shell\shell.json`.
 
 ## Right-click menu
 
-A mouse hook listens only while Explorer or the desktop is in front. A helper process asks Windows for the menu, so extensions of other apps run there and not in the shell. Nothing is injected into Explorer. Shift+right-click, or Show Windows Menu, opens the menu of Windows, and so does anything the shell isn't sure of. Menus inside other apps, Open and Save dialogs, windows run as administrator, and menus opened with the keyboard stay those of Windows. Commands that only exist in the short menu of Windows 11 are missing.
+A mouse hook listens only while Explorer or the desktop is in front. A helper process asks Windows for the menu, so extensions of other apps run there and not in the shell. Nothing is injected into Explorer. The helper goes on until its command is done, for example while Properties is open, also when the shell quits. Shift+right-click, or Show Windows Menu, opens the menu of Windows, and so does anything the shell isn't sure of. Menus inside other apps, Open and Save dialogs, windows run as administrator, and menus opened with the keyboard stay those of Windows. Commands that only exist in the short menu of Windows 11 are missing.
 
 ## Rendering
 

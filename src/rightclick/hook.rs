@@ -341,7 +341,7 @@ fn run(
         let _ = ready.send(Ok(GetCurrentThreadId()));
         let mut mouse = None;
         let mut timer = 0;
-        loop {
+        'all: loop {
             let next = front();
             if FRONT.replace(next) != next || mouse.is_none() {
                 GESTURE.set(Gesture::default());
@@ -376,8 +376,18 @@ fn run(
             {
                 timer = SetTimer(None, 0, 300, None);
             }
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                break;
+            loop {
+                if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                    break 'all;
+                }
+                // The mouse waits for this thread, so the timer only asks what is quick to answer.
+                let same = msg.message == WM_TIMER
+                    && FRONT.get().is_some_and(|own| {
+                        own.hwnd == GetForegroundWindow() && (own.desktop || !fullscreen(own.hwnd))
+                    });
+                if !same {
+                    break;
+                }
             }
         }
         if let Some(old) = mouse {
@@ -398,7 +408,27 @@ pub(super) fn current(click: Click, allow_popup: bool) -> bool {
             && within(HWND(click.view as _), target)
             && IsWindowVisible(target).as_bool()
             && ((foreground.0 as isize == click.root && (click.desktop || !fullscreen(foreground)))
+                // The desktop has two such windows, and a click can bring the other one in front.
+                || (click.desktop
+                    && pid(foreground) == click.pid
+                    && matches!(class(foreground).as_str(), "Progman" | "WorkerW"))
                 || (allow_popup && pid(foreground) == GetCurrentProcessId()))
+    }
+}
+
+/// On a quick click Explorer may have got the message to end its capture before the button.
+pub(super) fn let_go(click: Click) {
+    unsafe {
+        let target = HWND(click.target as _);
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(GetWindowThreadProcessId(target, None), &mut gui).is_ok()
+            && gui.hwndCapture == target
+        {
+            let _ = PostMessageW(Some(target), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -443,7 +473,6 @@ impl Listener {
         let stopped = stop.clone();
         let warm = Arc::new(AtomicBool::new(false));
         let wanted = warm.clone();
-        let job = broker::Job::new().map_err(io::Error::other)?;
         thread::Builder::new()
             .name("shell menus".into())
             .spawn(move || {
@@ -455,7 +484,7 @@ impl Listener {
                         .as_mut()
                         .is_none_or(|own: &mut broker::Helper| !own.alive())
                     {
-                        idle = job.spawn().ok();
+                        idle = broker::Helper::spawn().ok();
                     }
                     match rx.recv_timeout(std::time::Duration::from_secs(1)) {
                         Ok(Some(pending)) if pending.accepted.recv().is_ok() => {

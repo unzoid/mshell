@@ -32,6 +32,9 @@ pub(super) struct Selection {
     view: IFolderView2,
     parent: Pidl,
     selected: Vec<Pidl>,
+    pub desktop: bool,
+    /// Its icons are hidden, and may still be selected.
+    bare: bool,
 }
 
 impl Selection {
@@ -44,7 +47,7 @@ impl Selection {
                 "folder changed"
             );
             ensure!(
-                self.view.ItemCount(SVGIO_SELECTION)? == self.selected.len() as i32,
+                self.bare || self.view.ItemCount(SVGIO_SELECTION)? == self.selected.len() as i32,
                 "selection changed"
             );
             for item in &self.selected {
@@ -113,7 +116,10 @@ fn on_item(click: Click) -> Result<Option<IUIAutomationSelectionItemPattern>> {
                 return Ok(None);
             }
             ensure!(
-                kind == UIA_TextControlTypeId || kind == UIA_ImageControlTypeId,
+                // A name in a list with details is an edit that is only read.
+                kind == UIA_TextControlTypeId
+                    || kind == UIA_ImageControlTypeId
+                    || kind == UIA_EditControlTypeId,
                 "not the file list"
             );
             element = walker.GetParentElement(&element)?;
@@ -150,7 +156,7 @@ fn selected(hit: bool, mut state: impl FnMut() -> Result<(bool, i32)>) -> Result
             return Ok(count);
         }
         ensure!(
-            hit && count <= 512 && Instant::now() < until,
+            (!hit || count <= 512) && Instant::now() < until,
             "ambiguous selection"
         );
         std::thread::sleep(Duration::from_millis(5));
@@ -168,6 +174,7 @@ fn background(folder: &IShellFolder, owner: HWND) -> Result<IContextMenu> {
 pub(super) fn live(click: Click) -> Result<Source> {
     let item = on_item(click)?;
     let hit = item.is_some();
+    let bare = click.view == click.target;
     let shell = find(click)?;
     let owner = unsafe { GetAncestor(HWND(click.view as _), GA_ROOT) };
     ensure!(!owner.is_invalid());
@@ -178,7 +185,12 @@ pub(super) fn live(click: Click) -> Result<Source> {
                 Some(item) => item.CurrentIsSelected()?.as_bool(),
                 None => false,
             };
-            Ok((yes, view.ItemCount(SVGIO_SELECTION)?))
+            let count = if bare {
+                0
+            } else {
+                view.ItemCount(SVGIO_SELECTION)?
+            };
+            Ok((yes, count))
         })?;
         let persist: IPersistFolder2 = view.GetFolder()?;
         let parent = Pidl(persist.GetCurFolder()?);
@@ -198,6 +210,14 @@ pub(super) fn live(click: Click) -> Result<Source> {
                 selected.push(Pidl(view.Item(index)?));
                 last = index;
             }
+            // A key may have moved the selection in the meantime.
+            if let Some(item) = &item {
+                ensure!(
+                    item.CurrentIsSelected()?.as_bool()
+                        && view.ItemCount(SVGIO_SELECTION)? == count,
+                    "selection changed"
+                );
+            }
             let ids: Vec<_> = selected.iter().map(|p| p.0.cast_const()).collect();
             folder.GetUIObjectOf(owner, &ids, None)?
         } else {
@@ -216,6 +236,8 @@ pub(super) fn live(click: Click) -> Result<Source> {
                 view,
                 parent,
                 selected,
+                desktop: click.desktop,
+                bare,
             }),
         })
     }
@@ -325,6 +347,9 @@ mod tests {
         let mut states = [(false, 1), (true, 0), (true, 2)].into_iter();
         assert_eq!(selected(true, || Ok(states.next().unwrap())).unwrap(), 2);
         assert!(selected(false, || Ok((false, 1))).is_err());
+        // Explorer lets go of the old selection a moment after the click.
+        let mut states = [(false, 3), (false, 0)].into_iter();
+        assert_eq!(selected(false, || Ok(states.next().unwrap())).unwrap(), 0);
     }
     #[test]
     fn normal_desktop_and_explorer_modes_only_rename_items() {

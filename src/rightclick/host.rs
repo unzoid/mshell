@@ -30,7 +30,8 @@ use windows::Win32::{
         WindowsAndMessaging::{
             GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, MA_NOACTIVATE,
             MONITORINFOF_PRIMARY, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-            SetTimer, SetWindowLongPtrW, ShowWindow, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
+            SetTimer, SetWindowLongPtrW, ShowWindow, WM_MOUSEACTIVATE, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
         },
     },
 };
@@ -139,6 +140,8 @@ struct Looks {
     solid: bool,
     /// Its first row asks Siri.
     asks: bool,
+    /// The window that lets clicks through as soon as the menu goes.
+    hwnd: Option<HWND>,
 }
 
 /// The window of the menu.
@@ -152,6 +155,7 @@ pub struct Sheet {
     asks: Rc<dyn Fn()>,
     /// What is on screen, until its last frame.
     seen: Option<u64>,
+    hwnd: Option<HWND>,
 }
 
 impl Sheet {
@@ -175,6 +179,7 @@ impl Sheet {
             gone,
             asks,
             seen: None,
+            hwnd: None,
         }
     }
 
@@ -209,6 +214,7 @@ impl Sheet {
             );
         });
         self.seen = Some(session.token());
+        self.hwnd = looks.hwnd;
         self.session = Some(session);
         cx.notify();
     }
@@ -232,6 +238,9 @@ impl Render for Sheet {
         if !open && let Some(session) = self.session.take() {
             // After a choice nobody listens for this.
             session.dismiss();
+        }
+        if !open && let Some(hwnd) = self.hwnd.take() {
+            let_through(hwnd, true);
         }
         // Rows that nobody can reach are worse than the menu of Windows.
         if open
@@ -274,6 +283,8 @@ pub struct Clicks {
     own: Rc<RefCell<Option<Overlay<Sheet>>>>,
     token: Cell<Option<u64>>,
     place: Cell<CaptureRect>,
+    /// The right button counts as down since the click that asked for the menu.
+    held: Cell<bool>,
     _listener: Listener,
 }
 
@@ -320,6 +331,7 @@ impl Clicks {
             own,
             token: Cell::default(),
             place: Cell::default(),
+            held: Cell::default(),
             _listener: listener,
         })
     }
@@ -375,14 +387,15 @@ impl Clicks {
         };
         let place = room(at, screen, scale);
         // Only the main screen can be captured.
+        // Windows may have been faster. The picture comes after that, as it takes longer on a screen
+        // with a large scale.
+        if !session.claims() {
+            return;
+        }
         let glass = engine.filter(|_| main).filter(|engine| {
             engine.hide_also(&[own.hwnd]);
             engine.capture_now(Reader::Menu, place, false).is_ok()
         });
-        // Windows may have been faster in the meantime.
-        if !session.claims() {
-            return;
-        }
         own.below
             .set_source(glass.map(|engine| engine.feed() as Arc<dyn FrameSource>));
         own.below.set_place(place);
@@ -391,6 +404,10 @@ impl Clicks {
             for key in KEYS {
                 GetAsyncKeyState(i32::from(key.0));
             }
+            let_through(own.hwnd, false);
+            // Windows never heard that the button of this click went up.
+            let right = GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0;
+            self.held.set(right);
             if overlay::put(own.hwnd, Some(HWND_TOPMOST), place, SWP_NOACTIVATE).is_err() {
                 return session.native();
             }
@@ -405,6 +422,7 @@ impl Clicks {
         let looks = Looks {
             solid: glass.is_none(),
             asks,
+            hwnd: Some(own.hwnd),
         };
         if own
             .update(|own, window, cx| own.present(session.clone(), menu, near, looks, window, cx))
@@ -428,7 +446,14 @@ impl Clicks {
             let _ = GetCursorPos(&mut at);
             // Down now, or for a moment since the last time.
             let down = |key: VIRTUAL_KEY| GetAsyncKeyState(i32::from(key.0)) != 0;
-            let pressed = KEYS.map(down);
+            let pressed = KEYS.map(|key| {
+                if key != VK_RBUTTON || !self.held.get() {
+                    return down(key);
+                }
+                let own = GetAsyncKeyState(i32::from(key.0));
+                self.held.set(own < 0);
+                own & 1 != 0
+            });
             let own = self.place.get();
             let inside = (own.x..own.x + own.w as i32).contains(&at.x)
                 && (own.y..own.y + own.h as i32).contains(&at.y);
@@ -471,6 +496,15 @@ unsafe extern "system" fn calm(
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
+/// Whether clicks go to what is below it.
+fn let_through(hwnd: HWND, on: bool) {
+    unsafe {
+        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let how = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { old | how } else { old & !how });
+    }
+}
+
 fn close(own: &Overlay<Sheet>) {
     let own = own.clone();
     let app = own.app.clone();
@@ -490,6 +524,11 @@ impl Drop for Clicks {
             let _ = KillTimer(Some(self.shell), self.note as usize);
         }
         if let Some(own) = self.own.borrow_mut().take() {
+            unsafe {
+                let _ = ShowWindow(own.hwnd, SW_HIDE);
+            }
+            // At the end of the app nothing runs after this.
+            own.below.clear_gpu();
             close(&own);
         }
     }
@@ -593,6 +632,7 @@ mod tests {
         let mut looks = Looks {
             solid: false,
             asks: false,
+            hwnd: None,
         };
         let (view, mut cx) = app.add_window_view(|_, cx| {
             uiui::init(cx).unwrap();
@@ -776,6 +816,7 @@ mod tests {
             let looks = Looks {
                 solid: false,
                 asks: true,
+                hwnd: None,
             };
             handle
                 .update(&mut app, |own, window, cx| {

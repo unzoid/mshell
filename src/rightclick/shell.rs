@@ -33,6 +33,8 @@ enum Action {
     Open(HMENU, u32, String, Option<Menu>),
     Sort(SORTCOLUMN),
     Group(PROPERTYKEY, bool),
+    /// Turns this of the view on or off.
+    Flag(FOLDERFLAGS),
     Invoke(u32),
     Disabled,
 }
@@ -89,6 +91,87 @@ fn view_mode(verb: &str) -> Option<(FOLDERVIEWMODE, i32)> {
         "viewlogicalcontent" => (FVM_CONTENT, -1),
         _ => return None,
     })
+}
+
+/// Checks what Explorer shows now, and lets the rows of its flags work.
+fn looks(
+    view: &IFolderView2,
+    desktop: bool,
+    menu: &mut Menu,
+    actions: &mut Vec<Action>,
+) -> Result<()> {
+    let (mut mode, mut size) = (FOLDERVIEWMODE::default(), 0);
+    let flags = unsafe {
+        view.GetViewModeAndIconSize(&mut mode, &mut size)?;
+        FOLDERFLAGS(view.GetCurrentFolderFlags()? as i32)
+    };
+    bind_looks(menu, actions, desktop, (mode, size), flags);
+    Ok(())
+}
+
+fn bind_looks(
+    menu: &mut Menu,
+    actions: &mut Vec<Action>,
+    desktop: bool,
+    (mode, size): (FOLDERVIEWMODE, i32),
+    flags: FOLDERFLAGS,
+) {
+    let hidden = flags.contains(FWF_NOICONS);
+    let icons = matches!(
+        mode,
+        FVM_ICON | FVM_SMALLICON | FVM_THUMBNAIL | FVM_THUMBSTRIP
+    );
+    let shown = match mode {
+        FVM_ICON | FVM_THUMBNAIL if size >= 176 => "viewlogicaliconsextralarge",
+        FVM_ICON | FVM_THUMBNAIL if size >= 72 => "viewlogicaliconslarge",
+        FVM_ICON | FVM_THUMBNAIL if size > 16 => "viewlogicaliconsmedium",
+        FVM_ICON | FVM_THUMBNAIL | FVM_SMALLICON => "viewlogicaliconssmall",
+        FVM_LIST => "viewlogicallist",
+        FVM_DETAILS => "viewlogicaldetails",
+        FVM_TILE => "viewlogicaltiles",
+        FVM_CONTENT => "viewlogicalcontent",
+        _ => "",
+    };
+    for item in &mut menu.items {
+        let Item::Row {
+            id,
+            verb,
+            enabled,
+            checked,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if verb.starts_with("viewlogical") {
+            *checked = verb == shown;
+        }
+        let flag = match verb.as_str() {
+            "arrangeauto" => FWF_AUTOARRANGE,
+            "arrangeautogrid" => FWF_SNAPTOGRID,
+            _ => continue,
+        };
+        *checked = flags.contains(flag);
+        *enabled = icons && !hidden;
+        actions[*id as usize] = if *enabled {
+            Action::Flag(flag)
+        } else {
+            Action::Disabled
+        };
+    }
+    if desktop {
+        // Only the view that Explorer itself shows has this row.
+        menu.items.push(Item::Row {
+            id: actions.len() as u32,
+            label: "Show Desktop Icons".into(),
+            verb: String::new(),
+            shortcut: None,
+            enabled: true,
+            checked: !hidden,
+            submenu: None,
+        });
+        actions.push(Action::Flag(FWF_NOICONS));
+    }
 }
 
 // A detached view has no active columns. Match the localized names in Explorer.
@@ -326,6 +409,16 @@ impl Native {
         {
             columns(selection.verify()?, &verb, &mut menu, &mut self.actions)?;
         }
+        if let Some(selection) = &self.source.view
+            && verb == "view"
+        {
+            looks(
+                selection.verify()?,
+                selection.desktop,
+                &mut menu,
+                &mut self.actions,
+            )?;
+        }
         self.actions[id as usize] = Action::Open(handle, index, verb, Some(menu.clone()));
         Ok(menu)
     }
@@ -346,6 +439,11 @@ impl Native {
                 Some(Action::Group(key, ascending)) => {
                     confirm()?;
                     return Ok(view.SetGroupBy(key, *ascending)?);
+                }
+                Some(Action::Flag(flag)) => {
+                    confirm()?;
+                    let now = view.GetCurrentFolderFlags()? & flag.0 as u32;
+                    return Ok(view.SetCurrentFolderFlags(flag.0 as u32, now ^ flag.0 as u32)?);
                 }
                 Some(Action::Invoke(offset)) => *offset as usize,
                 _ => anyhow::bail!("not a command"),
@@ -466,6 +564,60 @@ mod tests {
             matches!(actions[..], [Action::Sort(a),Action::Disabled,Action::Sort(b)] if a.propkey == key && a.direction == SORT_DESCENDING && b.direction == SORT_ASCENDING)
         );
         Ok(())
+    }
+
+    #[test]
+    fn the_view_of_the_desktop_can_hide_its_icons() {
+        let row = |id, verb: &str| Item::Row {
+            id,
+            label: verb.into(),
+            verb: verb.into(),
+            shortcut: None,
+            enabled: verb.starts_with("view"),
+            checked: verb == "viewlogicaltiles",
+            submenu: None,
+        };
+        let mut menu = Menu {
+            items: vec![
+                row(0, "viewlogicaliconsmedium"),
+                row(1, "viewlogicaltiles"),
+                row(2, "arrangeauto"),
+            ],
+        };
+        let mut actions = vec![Action::Invoke(0), Action::Invoke(1), Action::Disabled];
+        let flags = FWF_AUTOARRANGE | FWF_DESKTOP;
+        bind_looks(&mut menu, &mut actions, true, (FVM_ICON, 48), flags);
+        let state: Vec<_> = menu
+            .items
+            .iter()
+            .map(|own| match own {
+                Item::Row {
+                    id,
+                    enabled,
+                    checked,
+                    ..
+                } => (*id, *enabled, *checked),
+                Item::Line => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            state,
+            [
+                (0, true, true),
+                (1, true, false),
+                (2, true, true),
+                (3, true, true)
+            ]
+        );
+        assert!(matches!(
+            actions[..],
+            [
+                Action::Invoke(0),
+                Action::Invoke(1),
+                Action::Flag(FWF_AUTOARRANGE),
+                Action::Flag(FWF_NOICONS)
+            ]
+        ));
     }
 
     #[test]

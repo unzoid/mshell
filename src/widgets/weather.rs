@@ -730,12 +730,12 @@ impl Worker {
                 self.status = Status::Ready;
                 self.failures = 0;
                 self.next = Some(Instant::now() + timing.refresh);
+                write_cache(&self.cache, &forecast);
                 shared.update(|p| {
                     let newer = set_latest(p, Some(forecast.clone()));
                     let ready = set_status(p, Status::Ready);
                     newer || ready
                 });
-                write_cache(&self.cache, &forecast);
             }
             None => {
                 self.failures = self.failures.saturating_add(1);
