@@ -184,14 +184,27 @@ fn fullscreen(hwnd: HWND) -> bool {
     }
 }
 
-/// Never while something covers the screen, and never while the game runs.
-fn listens(game: bool) -> bool {
+/// Why not to listen: never while something covers the screen, and never while the game runs.
+/// `before` is what it was.
+fn deaf(game: bool, before: Option<&'static str>) -> Option<&'static str> {
+    const GAME: &str = "not listening: the game runs";
+    if game {
+        return Some(GAME);
+    }
     unsafe {
         let hwnd = GetForegroundWindow();
-        let desktop = matches!(class(hwnd).as_str(), "Progman" | "WorkerW");
-        !game
-            && (desktop || !fullscreen(hwnd))
-            && SHQueryUserNotificationState().ok() == Some(QUNS_ACCEPTS_NOTIFICATIONS)
+        if hwnd.is_invalid() {
+            // There is none for a moment while it changes, which says nothing.
+            return before.filter(|own| *own != GAME);
+        }
+        if matches!(class(hwnd).as_str(), "Progman" | "WorkerW") {
+            return None;
+        }
+        if fullscreen(hwnd) {
+            return Some("not listening: the window in front covers the screen");
+        }
+        (SHQueryUserNotificationState().ok() != Some(QUNS_ACCEPTS_NOTIFICATIONS))
+            .then_some("not listening: Windows wants no notifications now")
     }
 }
 
@@ -534,16 +547,17 @@ fn look(listener: u32, inbox: Arc<Inbox>, ready: mpsc::Sender<u32>) {
         // A window can grow over the screen without another one coming in front.
         let timer = SetTimer(None, 0, 1000, None);
         let _ = ready.send(GetCurrentThreadId());
-        let mut before = false;
+        let mut before = Some("not listening yet");
         let mut game = genie::game_running();
         loop {
-            let now = listens(game);
+            let now = deaf(game, before);
             if now != before {
                 before = now;
-                let _ = PostThreadMessageW(listener, LISTEN, WPARAM(now as usize), LPARAM(0));
-                inbox.tell(|own| own.warm = now);
-                if !now {
-                    inbox.passed("no longer listening: a full screen, a game or quiet time");
+                let _ =
+                    PostThreadMessageW(listener, LISTEN, WPARAM(now.is_none() as usize), LPARAM(0));
+                inbox.tell(|own| own.warm = now.is_none());
+                if let Some(why) = now {
+                    inbox.passed(why);
                 }
             }
             if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
@@ -700,14 +714,13 @@ fn work(inbox: &Inbox, notify: &impl Fn(Event)) {
         }
         if helper.as_mut().is_none_or(|own| !own.alive()) {
             helper = Helper::spawn()
-                .inspect_err(|err| eprintln!("No helper for menus: {err}"))
+                .inspect_err(|err| broker::note(&format!("no helper: {err}")))
                 .ok();
         }
         if let Some(press) = press {
             helper = match helper.take() {
                 Some(own) => broker::serve_click(own, &press, inbox, notify),
                 None => {
-                    broker::note("no helper");
                     replay(&press);
                     None
                 }
