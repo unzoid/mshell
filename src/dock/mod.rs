@@ -5,7 +5,7 @@ pub mod apps;
 mod carried;
 mod drops;
 mod geometry;
-mod glass;
+pub mod glass;
 mod icons;
 mod menu;
 mod menus;

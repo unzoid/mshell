@@ -13,6 +13,7 @@ use crate::{
     spotlight::{self, Spotlight, SpotlightAnchor, SpotlightConfig, SpotlightShellAction},
     stage::{self, LiveSpec, MorphSpec, Stage, StageConfig},
     system::{self, Command, Worker},
+    widgets::Widgets,
 };
 use anyhow::{Result, bail, ensure};
 use std::{
@@ -50,7 +51,8 @@ const SPOTLIGHT_ACTION: u32 = WM_APP + 9;
 const SPOTLIGHT_OPEN_INITIAL: u32 = WM_APP + 10;
 const SPOTLIGHT_HIDE: u32 = WM_APP + 11;
 const CLICKS: u32 = WM_APP + 12;
-const _: () = assert!(CLICKS < appbar::NOTIFY);
+const SINK: u32 = WM_APP + 13;
+const _: () = assert!(SINK < appbar::NOTIFY);
 
 const HOTKEY_SPOTLIGHT: i32 = 1;
 
@@ -205,6 +207,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 let _ = PostMessageW(Some(hwnd), RESIZE, WPARAM(0), LPARAM(0));
             }
+            WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => {
+                let _ = PostMessageW(Some(hwnd), prefs::CHANGED, WPARAM(0), LPARAM(0));
+            }
             WM_MOVE => {
                 let _ = PostMessageW(Some(hwnd), REPOSITION, WPARAM(0), LPARAM(0));
             }
@@ -238,6 +243,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 | SPOTLIGHT_HIDE
                 | prefs::CHANGED
                 | CLICKS
+                | SINK
         );
         if handled {
             let mut action_to_run: Option<(HWND, Action)> = None;
@@ -293,6 +299,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             }
                         }
                         prefs::CHANGED => rt.shell.look_again(),
+                        SINK => {
+                            if let Some(widgets) = &rt.shell.widgets {
+                                widgets.sink();
+                            }
+                        }
                         REPOSITION => {
                             rt.shell.reposition_overlay()?;
                         }
@@ -325,6 +336,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             rt.shell.bar = None;
                             rt.shell.layout_changed(false)?;
                             rt.shell.reposition_spotlight()?;
+                            rt.shell.show_widgets();
                         }
                         CLICKS if w.0 == ASKED && rt.shell.clicks.is_some() => {
                             rt.shell.open_spotlight(true)?
@@ -351,6 +363,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             }
                         }
                         WM_TIMER if w.0 == TICK => {
+                            if let Some(widgets) = &rt.shell.widgets {
+                                widgets.tick(rt.shell.state.bar());
+                            }
                             if rt.shell.state.open.is_some_and(Menu::is_panel) {
                                 rt.shell.poll();
                             }
@@ -442,6 +457,7 @@ struct Shell {
     bar: Option<Layer>,
     stage: Stage,
     clicks: Option<Clicks>,
+    widgets: Option<Widgets>,
     spotlight: Option<Spotlight>,
     spotlight_last_dismiss: Option<Instant>,
     host: Host,
@@ -562,6 +578,7 @@ impl Shell {
             host,
             stage,
             clicks: None,
+            widgets: None,
             spotlight,
             spotlight_last_dismiss: None,
             hwnd,
@@ -595,6 +612,7 @@ impl Shell {
         this.watch_backdrop();
         if !demo && !verify && preview_height.is_none() {
             this.replace_menus(prefs::get().right_click);
+            this.show_widgets();
         }
         this.layout_changed(false)?;
         Ok(this)
@@ -608,6 +626,22 @@ impl Shell {
                 .inspect_err(|err| eprintln!("Windows keeps its menus: {err}"))
                 .ok();
         }
+    }
+
+    fn show_widgets(&mut self) {
+        // Only the shell itself listens, and not a preview.
+        let wanted = self.worker.is_some() && !self.verify && prefs::get().widgets;
+        if !wanted {
+            self.widgets = None;
+            return;
+        }
+        let hwnd = self.hwnd.0 as usize;
+        let widgets = self.widgets.get_or_insert_with(|| {
+            Widgets::new(self.stage.app(), move || unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as _)), SINK, WPARAM(0), LPARAM(0));
+            })
+        });
+        widgets.renew(self.state.bar());
     }
 
     fn hear_click(&self, w: usize) {
@@ -673,6 +707,7 @@ impl Shell {
             spotlight.look_again();
         }
         self.replace_menus(prefs::get().right_click);
+        self.show_widgets();
         crate::appearance::renew(self.stage.app());
     }
 

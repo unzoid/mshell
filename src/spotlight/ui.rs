@@ -237,6 +237,7 @@ pub(crate) fn register_fonts(cx: &gpui::App) -> anyhow::Result<()> {
         face!("GlassText-Regular"),
         face!("GlassText-Medium"),
         face!("GlassText-SemiBold"),
+        face!("GlassDisplay-Light"),
         face!("GlassDisplay-Regular"),
         face!("GlassDisplay-Medium"),
         face!("GlassDisplay-SemiBold"),

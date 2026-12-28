@@ -1,8 +1,6 @@
 //! Calendar and clock arithmetic for the month and analog clock widgets, and the
 //! Windows locale settings they follow.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_ITIME};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::PCWSTR;
@@ -28,7 +26,9 @@ const INITIALS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 pub struct FirstDay(pub u8);
 
 impl FirstDay {
+    #[cfg(test)]
     pub const MONDAY: FirstDay = FirstDay(0);
+    #[cfg(test)]
     pub const SUNDAY: FirstDay = FirstDay(6);
 
     pub fn from_windows(value: u32) -> FirstDay {
@@ -136,27 +136,6 @@ impl Month {
     }
 }
 
-/// Time from `now` to the next whole minute (1 s ..= 60 s).
-pub fn until_next_minute(now: SystemTime) -> Duration {
-    let d = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let left = 60_000_000_000 - d.as_nanos() % 60_000_000_000;
-    Duration::from_nanos(left as u64)
-}
-
-/// Time from `now` to the next midnight at a fixed UTC offset in seconds.
-pub fn until_midnight(now: SystemTime, offset_secs: i64) -> Duration {
-    let d = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-    let local = secs.saturating_add(offset_secs).rem_euclid(86_400);
-    let left = 86_400 - local;
-    Duration::from_secs(left as u64) - Duration::from_nanos(u64::from(d.subsec_nanos()))
-}
-
-/// Time from `now` to the next local midnight.
-pub fn until_next_midnight(now: SystemTime) -> Duration {
-    until_midnight(now, local_offset())
-}
-
 /// Angles in degrees clockwise from twelve o'clock: (hour hand, minute hand).
 /// The hour hand moves with the minutes.
 pub fn hand_angles(hour: u8, minute: u8) -> (f32, f32) {
@@ -189,24 +168,6 @@ pub fn local_now() -> LocalTime {
     }
 }
 
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// Seconds east of UTC in the user's time zone right now, rounded to the
-/// quarter hour so that the two clock reads may straddle a second.
-fn local_offset() -> i64 {
-    let t = local_now();
-    let local = i64::from(t.hour) * 3_600 + i64::from(t.minute) * 60 + i64::from(t.second);
-    let utc = unix_now().rem_euclid(86_400);
-    let diff = (local - utc).rem_euclid(86_400);
-    let diff = if diff > 43_200 { diff - 86_400 } else { diff };
-    (diff + 450).div_euclid(900) * 900
-}
-
 fn locale_int(kind: u32) -> Option<u32> {
     let mut buf = [0u16; 16];
     // SAFETY: the buffer is valid for writes; a null locale name means the user's locale.
@@ -234,10 +195,6 @@ mod tests {
 
     fn days(month: &Month) -> Vec<u8> {
         month.weeks.iter().flatten().flatten().copied().collect()
-    }
-
-    fn at(year: i32, month: u8, day: u8) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(days_from_civil(year, month, day) as u64 * 86_400)
     }
 
     #[test]
@@ -407,50 +364,6 @@ mod tests {
         assert_eq!((month_name(0), month_name(13)), ("", ""));
         assert!(weeks(2026, 0, FirstDay::MONDAY).is_empty());
         assert!(weeks(2026, 13, FirstDay::SUNDAY).is_empty());
-    }
-
-    #[test]
-    fn minutes_and_midnights() {
-        let secs = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
-        assert_eq!(until_next_minute(secs(0)), Duration::from_secs(60));
-        assert_eq!(until_next_minute(secs(59)), Duration::from_secs(1));
-        assert_eq!(until_next_minute(secs(60)), Duration::from_secs(60));
-        assert_eq!(until_next_minute(secs(61)), Duration::from_secs(59));
-        assert_eq!(
-            until_next_minute(secs(1_700_000_000) + Duration::from_millis(250)),
-            Duration::from_millis(39_750)
-        );
-        assert_eq!(
-            until_next_minute(secs(59) + Duration::from_millis(999)),
-            Duration::from_millis(1)
-        );
-
-        assert_eq!(until_midnight(secs(0), 0), Duration::from_secs(86_400));
-        assert_eq!(
-            until_midnight(secs(0) + Duration::from_millis(500), 0),
-            Duration::from_millis(86_399_500)
-        );
-        assert_eq!(until_midnight(secs(43_200), 0), Duration::from_secs(43_200));
-        assert_eq!(until_midnight(secs(86_399), 0), Duration::from_secs(1));
-
-        // 2026-12-31 23:30 UTC is 18:30 in New York (-5), 05:00 on 1 January in India (+5:30).
-        let nye = at(2026, 12, 31) + Duration::from_secs(23 * 3600 + 30 * 60);
-        assert_eq!(
-            until_midnight(nye, -5 * 3600),
-            Duration::from_secs(5 * 3600 + 1800)
-        );
-        assert_eq!(until_midnight(nye, 19_800), Duration::from_secs(19 * 3600));
-        assert_eq!(until_midnight(nye, 0), Duration::from_secs(1800));
-        // DST: 2026-03-29 01:00 UTC is 03:00 in Amsterdam, which is on UTC+2 that morning.
-        assert_eq!(
-            until_midnight(at(2026, 3, 29) + Duration::from_secs(3600), 7200),
-            Duration::from_secs(21 * 3600)
-        );
-        // A real clock read lands within a minute and within a day.
-        let a = until_next_minute(SystemTime::now());
-        let b = until_next_midnight(SystemTime::now());
-        assert!(a > Duration::ZERO && a <= Duration::from_secs(60));
-        assert!(b > Duration::ZERO && b <= Duration::from_secs(86_400));
     }
 
     #[test]

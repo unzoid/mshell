@@ -6,13 +6,14 @@ use crate::{
         view::image,
     },
     glyph::{self, glyph},
-    prefs::{self, Prefs},
+    prefs::{self, Prefs, Side},
+    widgets::{self, weather::Place as City},
 };
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc};
 use tiny_skia::Pixmap;
 use uiui::{
-    Switch, ValueChanged,
+    SegmentedControl, Switch, TextField, TextFieldEvent, TextFieldStyle, ValueChanged,
     glass::{Appearance as Shade, GlassGroup, GlassMaterial, GlassShape, GlassVariant},
 };
 use uiui_render::{
@@ -92,6 +93,10 @@ pub struct AppearanceView {
     prefs: Prefs,
     focus: FocusHandle,
     switches: Vec<(Kind, Entity<Switch>)>,
+    side: Entity<SegmentedControl>,
+    city: Entity<TextField>,
+    /// Somebody writes the name of a city.
+    seeks: bool,
     shows: Rc<Shows>,
     /// Where the slider is, and whether somebody holds it.
     track: Rc<Cell<Bounds<Pixels>>>,
@@ -136,18 +141,60 @@ impl AppearanceView {
                 own.set_accessibility_label(kind.words().0, cx);
                 own
             });
-            cx.subscribe(&own, move |own: &mut Self, _, on: &ValueChanged<bool>, cx| {
-                own.change(true, cx, |prefs| *kind.of(prefs) = on.0);
-            })
+            cx.subscribe(
+                &own,
+                move |own: &mut Self, _, on: &ValueChanged<bool>, cx| {
+                    own.change(true, cx, |prefs| *kind.of(prefs) = on.0);
+                },
+            )
             .detach();
             (kind, own)
         });
+        let side = cx.new(|cx| {
+            let chosen = usize::from(prefs.side == Side::Right);
+            SegmentedControl::new(["Left", "Right"], chosen, cx)
+        });
+        cx.subscribe(&side, |own, _, chosen: &ValueChanged<usize>, cx| {
+            let side = [Side::Left, Side::Right][chosen.0.min(1)];
+            own.change(true, cx, |prefs| prefs.side = side);
+        })
+        .detach();
+        let city = cx.new(|cx| {
+            let mut own = TextField::new("City", cx).style(TextFieldStyle::Bare);
+            own.set_text(name(&prefs), cx);
+            own
+        });
+        cx.subscribe(&city, |own, city, event: &TextFieldEvent, cx| {
+            match event {
+                TextFieldEvent::Changed => {
+                    let words = city.read(cx).text().trim().to_owned();
+                    own.seeks = !words.is_empty() && words != name(&own.prefs);
+                    if own.seeks {
+                        widgets::weather().search(&words);
+                    }
+                }
+                TextFieldEvent::Submitted => {
+                    if let Some(first) = own.found(cx).first() {
+                        own.choose(first.clone(), cx);
+                    }
+                }
+                TextFieldEvent::Cancelled => {
+                    own.seeks = false;
+                    city.update(cx, |city, cx| city.set_text(name(&own.prefs), cx));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
             prefs,
             focus,
             switches: switches.into(),
+            side,
+            city,
+            seeks: false,
             shows: Rc::new(Shows::new(window.scale_factor())),
             track: Rc::default(),
             held: false,
@@ -164,7 +211,69 @@ impl AppearanceView {
                 }
             });
         }
+        let side = usize::from(self.prefs.side == Side::Right);
+        self.side.update(cx, |own, cx| {
+            if own.selected_index() != side {
+                own.set_selected_index(side, true, cx);
+            }
+        });
         cx.notify();
+    }
+
+    /// The cities with the name that was written.
+    fn found(&self, cx: &App) -> Vec<City> {
+        let found = widgets::weather().results();
+        let is_of_it = self.seeks && found.0.trim() == self.city.read(cx).text().trim();
+        let all = found.1.iter().take(5).cloned();
+        if is_of_it { all.collect() } else { Vec::new() }
+    }
+
+    fn choose(&mut self, city: City, cx: &mut Context<Self>) {
+        self.seeks = false;
+        self.city
+            .update(cx, |own, cx| own.set_text(city.name.clone(), cx));
+        self.change(true, cx, |own| own.place = Some(city));
+    }
+
+    fn cities(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let found = self.found(cx);
+        if found.is_empty() {
+            return None;
+        }
+        let rows = found.into_iter().enumerate().map(|(i, city)| {
+            div()
+                .id(("city", i))
+                .flex()
+                .gap(px(6.))
+                .px(px(9.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .text_size(px(12.5))
+                .hover(|own| own.bg(rgb(BLUE)))
+                .child(city.name.clone())
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(white().opacity(0.5))
+                        .child(city.region.clone()),
+                )
+                .on_click(cx.listener(move |own, _, _, cx| own.choose(city.clone(), cx)))
+        });
+        let list = div()
+            .absolute()
+            .right_0()
+            .bottom(px(32.))
+            .w(px(250.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(rgb(0x2c2c2c))
+            .border(px(0.5))
+            .border_color(white().opacity(0.14))
+            .shadow_lg()
+            .occlude()
+            .children(rows);
+        Some(deferred(list))
     }
 
     fn change(&mut self, keeps: bool, cx: &mut Context<Self>, how: impl FnOnce(&mut Prefs)) {
@@ -281,7 +390,11 @@ impl AppearanceView {
             .gap(px(14.))
             .children(Icons::ALL.iter().enumerate().map(|(i, (icons, name))| {
                 let chosen = self.prefs.icons == *icons;
-                let ring: Hsla = if chosen { rgb(BLUE).into() } else { transparent_black() };
+                let ring: Hsla = if chosen {
+                    rgb(BLUE).into()
+                } else {
+                    transparent_black()
+                };
                 let icons = *icons;
                 div()
                     .id(("look", i))
@@ -341,6 +454,14 @@ impl AppearanceView {
     }
 }
 
+/// Of the city of the weather.
+fn name(prefs: &Prefs) -> String {
+    prefs
+        .place
+        .as_ref()
+        .map_or_else(String::new, |own| own.name.clone())
+}
+
 fn color([r, g, b]: [u8; 3]) -> Hsla {
     Rgba {
         r: f32::from(r) / 255.,
@@ -360,7 +481,13 @@ fn small(icons: Icons, tint: [u8; 3]) -> Div {
         Icons::Clear => (white().opacity(0.28), white().opacity(0.95)),
         Icons::Tinted => (tint.blend(black().opacity(0.62)), tint),
     };
-    let card = || div().absolute().bg(back).border(px(0.5)).border_color(white().opacity(0.22));
+    let card = || {
+        div()
+            .absolute()
+            .bg(back)
+            .border(px(0.5))
+            .border_color(white().opacity(0.22))
+    };
     let line = |wide: f32, high: f32| div().w(px(wide)).h(px(high)).rounded_full().bg(front);
     div()
         .relative()
@@ -404,7 +531,13 @@ fn small(icons: Icons, tint: [u8; 3]) -> Div {
 fn sheets(solid: bool) -> Div {
     let gray = white().opacity(0.52);
     let sheet = |x: f32, y: f32, round: f32| {
-        let own = div().absolute().left(px(x)).top(px(y)).w(px(13.)).h(px(10.)).rounded(px(round));
+        let own = div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(13.))
+            .h(px(10.))
+            .rounded(px(round));
         if solid {
             own.bg(rgb(0x969696)).border_1().border_color(rgb(CARD))
         } else {
@@ -510,7 +643,10 @@ fn scenery(wide: u32, high: u32) -> Pixmap {
         // Each finer layer lies turned over the one before it, or else squares show.
         let turned = |by: f32, turn: f32| {
             let (sin, cos) = turn.sin_cos();
-            noise((u * cos - v * sin) * by + 40., (u * sin + v * cos) * by + 40.)
+            noise(
+                (u * cos - v * sin) * by + 40.,
+                (u * sin + v * cos) * by + 40.,
+            )
         };
         let rough = turned(7., 0.6) * 0.45 + turned(17., 1.7) * 0.33 + turned(39., 2.5) * 0.22;
         let roof = 0.1 + (x - 0.72).powi(2) * 1.1;
@@ -689,15 +825,43 @@ impl Render for AppearanceView {
                     .items_center()
                     .justify_between()
                     .child(
-                        div().flex().flex_col().gap(px(1.)).child(words(name)).child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(white().opacity(0.55))
-                                .child(detail),
-                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(words(name))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(white().opacity(0.55))
+                                    .child(detail),
+                            ),
                     )
                     .child(switch.clone()),
             );
+            if *kind == Kind::Widgets && self.prefs.widgets {
+                let line = || row().py(px(7.)).items_center().justify_between();
+                let city = div()
+                    .relative()
+                    .w(px(170.))
+                    .h(px(28.))
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .bg(white().opacity(0.07))
+                    .child(self.city.clone())
+                    .children(self.cities(cx));
+                more = more
+                    .child(separator())
+                    .child(
+                        line()
+                            .child(words("Side of the Screen"))
+                            .child(div().w(px(170.)).child(self.side.clone())),
+                    )
+                    .child(separator())
+                    .child(line().child(words("Weather For")).child(city));
+            }
         }
         let light = |id: &'static str, on: u32| {
             div()
@@ -769,6 +933,9 @@ impl Render for AppearanceView {
                 }),
             )
             .on_key_down(cx.listener(|own, event: &KeyDownEvent, window, cx| {
+                if TextField::focused(window, cx).is_some() {
+                    return;
+                }
                 match event.keystroke.key.as_str() {
                     "left" => own.step(-0.1, cx),
                     "right" => own.step(0.1, cx),
@@ -810,7 +977,11 @@ mod tests {
         let cx = VisualTestContext::from_window(handle.into(), &app);
         cx.simulate_scale_factor_change(scale);
         cx.run_until_parked_with_frame();
-        for (level, icons) in [(0., Icons::Default), (0.5, Icons::Clear), (1., Icons::Tinted)] {
+        for (level, icons) in [
+            (0., Icons::Default),
+            (0.5, Icons::Clear),
+            (1., Icons::Tinted),
+        ] {
             handle
                 .update(&mut app, |own, window, cx| {
                     own.shows = Rc::new(Shows::new(window.scale_factor()));

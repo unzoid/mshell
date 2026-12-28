@@ -150,6 +150,7 @@ pub struct Forecast {
 
 impl Forecast {
     /// Fixed, made-up forecast (Cupertino, a winter afternoon) for demos and tests.
+    #[cfg(test)]
     pub fn sample() -> Forecast {
         let base = 1_798_394_400; // 2026-12-27 10:00 in Cupertino (UTC-8)
         let skies: [Sky; HOURS] = [
@@ -663,6 +664,7 @@ fn set_status(published: &mut Published, status: Status) -> bool {
 
 enum Command {
     SetPlace(Option<Place>),
+    #[cfg(test)]
     Refresh,
 }
 
@@ -769,9 +771,11 @@ fn forecast_loop(
         };
         match command {
             Some(Command::SetPlace(place)) => worker.set_place(&shared, place),
+            #[cfg(test)]
             Some(Command::Refresh) if worker.place.is_some() => {
                 worker.fetch(&shared, &timing, get, true)
             }
+            #[cfg(test)]
             Some(Command::Refresh) => {}
             None if worker.place.is_some() => worker.fetch(&shared, &timing, get, false),
             None => worker.next = None,
@@ -855,7 +859,6 @@ pub struct Weather {
     shared: Arc<Shared>,
     tx: Sender<Command>,
     search_tx: Sender<SearchCmd>,
-    cache: Option<PathBuf>,
 }
 
 impl Weather {
@@ -887,7 +890,7 @@ impl Weather {
             worker.next = Some(Instant::now() + Duration::from_secs(wait));
         }
         let (forecast_shared, search_shared) = (shared.clone(), shared.clone());
-        let forecast_cache = cache.clone();
+        let forecast_cache = cache;
         std::thread::spawn(move || {
             forecast_loop(
                 rx,
@@ -903,7 +906,6 @@ impl Weather {
             shared,
             tx,
             search_tx,
-            cache,
         }
     }
 
@@ -919,6 +921,7 @@ impl Weather {
         self.shared.read().status
     }
 
+    #[cfg(test)]
     pub fn refresh(&self) {
         let _ = self.tx.send(Command::Refresh);
     }

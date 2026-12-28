@@ -50,7 +50,7 @@ fn platter(high: f64, scale: f64) -> GlassMaterial {
 }
 
 /// How much light there is along the edge. The library's glass has 0.147.
-fn light(group: &GlassGroup, light: f32) {
+pub fn light(group: &GlassGroup, light: f32) {
     let (luminance, chroma) = (0.912, 1.1765);
     let mut matrix = ColorMatrix::IDENTITY;
     for row in 0..3 {
