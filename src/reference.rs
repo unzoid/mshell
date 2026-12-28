@@ -5,10 +5,43 @@ use crate::{
     paint::{self, Fonts},
 };
 use anyhow::{Result, ensure};
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use tiny_skia::Pixmap;
+/// Preview can use a local clean wallpaper sample from the reference clip.
+/// This file has no Spotlight UI, dock or menu bar. Live glass always samples
+/// the actual Windows desktop, and the pixel tests keep their fixed pattern.
+pub fn preview_backdrop(width: u32, height: u32, scale: f32) -> Pixmap {
+    let source = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent()?
+            .ancestors()
+            .take(5)
+            .find_map(|dir| Pixmap::load_png(dir.join("references/local/spotlight-wall.png")).ok())
+    });
+    let Some(source) = source else {
+        return backdrop(width, height, scale);
+    };
+    let mut dst = Pixmap::new(width, height).unwrap();
+    let mut paint = tiny_skia::Paint::default();
+    let factor = (width as f32 / source.width() as f32).max(height as f32 / source.height() as f32);
+    let offset = (width as f32 - source.width() as f32 * factor) * 0.5;
+    paint.shader = tiny_skia::Pattern::new(
+        source.as_ref(),
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::FilterQuality::Bilinear,
+        1.0,
+        tiny_skia::Transform::from_scale(factor, factor).post_translate(offset, 0.),
+    );
+    dst.fill_rect(
+        tiny_skia::Rect::from_xywh(0., 0., width as f32, height as f32).unwrap(),
+        &paint,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    dst
+}
+
 /// A synthetic indigo gradient behind the Apple menu, with curved changes in
 /// luminance to exercise refraction as the user tracks across the other titles.
-pub fn backdrop(width: u32, height: u32) -> Pixmap {
+pub fn backdrop(width: u32, height: u32, scale: f32) -> Pixmap {
     let mut image = Pixmap::new(width, height).unwrap();
     let smooth = |v: f32| {
         let t = v.clamp(0., 1.);
@@ -70,6 +103,40 @@ pub fn backdrop(width: u32, height: u32) -> Pixmap {
         mix([21., 34., 168.], wave * smooth(front * 1.55 + 0.1));
         mix([12., 17., 102.], wave * smooth(front * 0.99));
         mix([134., 245., 255.], wave * 0.86 * (-front.abs() * 12.).exp());
+        // A second fold behind the status area makes the difference between
+        // Clear and Regular visible over both the circular and wide controls.
+        // Anchor it to the right in points so that both DPI trials see the
+        // same transitions. All colors and curves here are synthetic.
+        let u = 1. - (1. - x) * width as f32 / (360. * scale);
+        let v = y * height as f32 / (554. * scale);
+        let weight = smooth(1. + u * 1.35) * smooth((x - 0.33) * 4.);
+        if weight > 0. {
+            let purple = smooth((v + 0.02) * 1.69);
+            let mut field = [
+                12. + 80. * purple,
+                5. + 55. * purple,
+                136. + 59. * smooth((v + 0.01) * 2.46),
+            ];
+            let mut tone = |rgb: [f32; 3], a: f32| {
+                for (ch, target) in field.iter_mut().zip(rgb) {
+                    *ch += (target - *ch) * a;
+                }
+            };
+            let valley = v - 0.628 + 0.18 * u + 0.076 * u * u;
+            tone([1., 20., 133.], smooth(0.52 + valley * 8.6));
+            tone(
+                [8., 53., 176.],
+                0.5 * (-((valley - 0.055) * 17.).powi(2)).exp(),
+            );
+            let ridge = v - 1.013 + 0.436 * u + 0.064 * u * u;
+            tone([88., 111., 191.], smooth(0.5 + ridge * 15.));
+            tone([125., 146., 196.], smooth(0.5 + (ridge - 0.118) * 12.));
+            tone(
+                [188., 198., 224.],
+                0.7 * (-((ridge - 0.099) * 100.).powi(2)).exp(),
+            );
+            mix(field, weight);
+        }
         // Fixed, zero-mean dither at the last quantization step.
         let noise = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 / 255. - 0.5;
         for j in 0..3 {
@@ -81,34 +148,80 @@ pub fn backdrop(width: u32, height: u32) -> Pixmap {
 }
 
 pub fn composite(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
-    dst.draw_pixmap(
-        x,
-        y,
-        src.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
+    blend(dst, src, x, y, 1.);
 }
 
-fn render(width: u32, height: u32, scale: f32, fonts: &Fonts, macbook: bool) -> Result<Pixmap> {
-    let state = State {
-        open: Some(Menu::Apple),
-        selected: Some(2),
+/// Premultiplied source-over at whole pixels. This runs several times for each
+/// frame of a morph, where a general rasterizer takes too long.
+pub fn blend(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, opacity: f32) {
+    let part = |at: i32, src: u32, dst: u32| {
+        let start = at.clamp(0, dst as i32);
+        let end = (at + src as i32).clamp(start, dst as i32);
+        (
+            start as usize,
+            (start - at) as usize,
+            (end - start) as usize,
+        )
+    };
+    let (left, from_x, w) = part(x, src.width(), dst.width());
+    let (top, from_y, h) = part(y, src.height(), dst.height());
+    if w == 0 || h == 0 {
+        return;
+    }
+    let opacity = (opacity.clamp(0., 1.) * 255.).round() as u16;
+    let scale = |v: u8, by: u16| {
+        let v = v as u16 * by + 128;
+        ((v + (v >> 8)) >> 8) as u8
+    };
+    let (stride, src_stride) = (dst.width() as usize, src.width() as usize);
+    let lines = dst.data_mut().as_chunks_mut::<4>().0;
+    let source = src.data().as_chunks::<4>().0;
+    for row in 0..h {
+        let line = &mut lines[(top + row) * stride + left..][..w];
+        let from = &source[(from_y + row) * src_stride + from_x..][..w];
+        for (d, s) in line.iter_mut().zip(from) {
+            let s = s.map(|v| scale(v, opacity));
+            let rest = 255 - s[3] as u16;
+            *d = std::array::from_fn(|i| s[i].saturating_add(scale(d[i], rest)));
+        }
+    }
+}
+
+fn render(
+    width: u32,
+    height: u32,
+    gpu: &mut crate::glass::Renderer,
+    fonts: &Fonts,
+    macbook: bool,
+    menu: Menu,
+) -> Result<Pixmap> {
+    let scale = gpu.scale;
+    let mut state = State {
+        open: Some(menu),
+        selected: (menu == Menu::Apple).then_some(2),
         macbook,
         ..Default::default()
     };
+    state.controls.sample = true;
+    state.controls.status = crate::controls::Status::sample();
     let layout = Layout::new(&state, width as f32 / scale);
     let p = layout.panel.unwrap();
-    let mut image = backdrop(width, height);
-    let mut gpu = crate::glass::Renderer::new(scale)?;
-    let base = gpu.popup(p, Some(&image))?;
+    let mut image = backdrop(width, height, scale);
+    let base = gpu.popup(
+        p,
+        Some(crate::glass::Scene {
+            pixels: &image,
+            x: 0,
+            y: 0,
+        }),
+        None,
+    )?;
     let x = (p.x * scale).round() as i32;
     let y = (p.y * scale).round() as i32;
-    composite(&mut image, &base, x - gpu.margin(), y - gpu.margin());
+    composite(&mut image, &base.image, x - gpu.margin(), y - gpu.margin());
     let bar = paint::bar(width, scale, &layout, &state, "Sat Dec 26  2:47 PM", fonts);
     composite(&mut image, &bar, 0, 0);
-    let popup = paint::popup(Menu::Apple, &state, fonts, scale);
+    let popup = paint::popup(menu, &state, fonts, scale);
     composite(
         &mut image,
         &popup,
@@ -131,7 +244,20 @@ pub fn export() -> Result<()> {
         (1400, 500, 1.25, false, "desktop"),
         (2940, 800, 2., true, "macbook"),
     ] {
-        let image = render(width, height, scale, &fonts, mac)?;
+        let mut gpu = crate::glass::Renderer::new(scale)?;
+        let image = render(width, height, &mut gpu, &fonts, mac, Menu::Apple)?;
+        for (menu, kind) in [
+            (Menu::Control, "control"),
+            (Menu::Network, "wifi"),
+            (Menu::DisplayDetail, "display"),
+        ] {
+            let h = ((menu.height() + 70.) * scale).round() as u32;
+            let w = (360. * scale).round() as u32;
+            render(width, h, &mut gpu, &fonts, true, menu)?
+                .clone_rect(tiny_skia::IntRect::from_xywh((width - w) as i32, 0, w, h).unwrap())
+                .unwrap()
+                .save_png(format!("captures/{name}-{kind}.png"))?;
+        }
         image.save_png(format!("captures/{name}.png"))?;
         let bar = image
             .clone_rect(
@@ -160,7 +286,7 @@ pub fn export() -> Result<()> {
                 ink.save_png(format!("captures/{name}-coverage.png"))?;
             }
         }
-        let mut scene = backdrop(width, height);
+        let mut scene = backdrop(width, height, scale);
         composite(&mut scene, &idle, 0, 0);
         scene
             .clone_rect(tiny_skia::IntRect::from_xywh(0, 0, width, idle.height()).unwrap())

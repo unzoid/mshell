@@ -1,7 +1,9 @@
 //! All coordinates are logical points. Both the renderer and input use this layout.
+use crate::controls::{Controls, Shape, Widget};
 
 pub const POPUP_WIDTH: f32 = 229.;
 pub const GAP: f32 = 1.;
+pub const CONTROL_GAP: f32 = 12.;
 pub const RADIUS: f32 = 13.;
 pub const PAD: f32 = 5.;
 const ROW: f32 = 24.;
@@ -10,7 +12,10 @@ const DIVIDER: f32 = 11.;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
     Open(&'static str),
+    // A Windows overlay that only opens through its shortcut, Win and this key.
+    Shortcut(u16),
     Show(&'static str),
+    Widget(Widget),
     Clock,
     Profile,
     Quit,
@@ -32,9 +37,7 @@ const DOWNLOADS: Item = Item("Downloads", Show("shell:Downloads"));
 const RECENT: Item = Item("Recent Items", Show("shell:Recent"));
 const CLOCK: Item = Item("Show Seconds", Clock);
 const PROFILE: Item = Item("MacBook Bar Height", Profile);
-const WIFI: Item = Item("Network Settings…", Open("ms-settings:network-status"));
 const DISPLAY: Item = Item("Displays…", Open("ms-settings:display"));
-const SOUND: Item = Item("Sound…", Open("ms-settings:sound"));
 const DATE: Item = Item("Date & Time…", Open("ms-settings:dateandtime"));
 const TASKS: Item = Item("Task Manager…", Open("taskmgr.exe"));
 
@@ -52,6 +55,10 @@ pub enum Menu {
     Power,
     Search,
     Control,
+    DisplayDetail,
+    Bluetooth(u8),
+    Sharing,
+    Sound(u8),
     Time,
 }
 use Menu::*;
@@ -147,25 +154,12 @@ impl Menu {
                     Open("ms-settings:batterysaver-usagedetails"),
                 ),
             ],
-            Network => &[
-                WIFI,
-                Item("Wi-Fi…", Open("ms-settings:network-wifi")),
-                Item("Ethernet…", Open("ms-settings:network-ethernet")),
-            ],
+            Network | Control | DisplayDetail | Bluetooth(_) | Sharing | Sound(_) => &[],
             Search => &[
                 Item("Search Files…", Open("search-ms:")),
                 RECENT,
                 LINE,
                 Item("Search Settings…", Open("ms-settings:search")),
-            ],
-            Control => &[
-                WIFI,
-                Item("Bluetooth…", Open("ms-settings:bluetooth")),
-                LINE,
-                DISPLAY,
-                SOUND,
-                LINE,
-                SETTINGS,
             ],
             Time => &[
                 CLOCK,
@@ -176,8 +170,70 @@ impl Menu {
         }
     }
 
+    /// The titles on the left. Once one is open, pointing at another is enough.
+    /// The icons and the clock on the right have to be clicked.
+    pub fn is_title(self) -> bool {
+        !self.is_panel() && !matches!(self, Power | Search | Time)
+    }
+    pub fn is_panel(self) -> bool {
+        self == Control || self.module().is_some()
+    }
+    /// The Control Center module that this panel grows out of.
+    pub fn module(self) -> Option<Widget> {
+        Some(match self {
+            Network => Widget::Wifi,
+            Bluetooth(_) => Widget::Bluetooth,
+            Sharing => Widget::Sharing,
+            DisplayDetail => Widget::Display,
+            Sound(_) => Widget::Sound,
+            _ => return None,
+        })
+    }
+    pub const LIST_ROW: f32 = 32.;
+    /// Center of the first row and the number of rows.
+    pub fn list(self) -> Option<(f32, u8)> {
+        match self {
+            Bluetooth(n) => Some((63., n)),
+            Sharing => Some((63., 2)),
+            Sound(n) => Some((112., n)),
+            _ => None,
+        }
+    }
+    pub fn tab(self) -> Self {
+        match self {
+            DisplayDetail | Bluetooth(_) | Sharing | Sound(_) => Control,
+            menu => menu,
+        }
+    }
+    pub fn width(self) -> f32 {
+        match self {
+            _ if self.module().is_some() => 308.,
+            Control => 292.,
+            _ => POPUP_WIDTH,
+        }
+    }
     pub fn height(self) -> f32 {
-        2. * PAD + self.items().iter().map(Item::height).sum::<f32>()
+        if let Some((first, n)) = self.list() {
+            return first + (f32::from(n) - 1.) * Self::LIST_ROW + 55.;
+        }
+        match self {
+            Network => 240.,
+            DisplayDetail => 192.,
+            Control => 484.,
+            _ => 2. * PAD + self.items().iter().map(Item::height).sum::<f32>(),
+        }
+    }
+    pub fn shapes(self) -> Vec<Shape> {
+        match self {
+            Control => crate::controls::TILES.to_vec(),
+            _ => vec![Shape::new(
+                0.,
+                0.,
+                self.width(),
+                self.height(),
+                if self.module().is_some() { 16. } else { RADIUS },
+            )],
+        }
     }
 
     pub fn rows(self) -> impl Iterator<Item = (usize, f32, &'static Item)> {
@@ -203,11 +259,20 @@ pub struct Tab {
     pub x: f32,
     pub w: f32,
 }
+impl Tab {
+    pub fn pill_width(self) -> f32 {
+        match self.menu {
+            Network | Power | Search => 42.,
+            Control => 46.,
+            _ => self.w + 8.,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Panel {
     pub x: f32,
     pub y: f32,
-    pub height: f32,
+    pub menu: Menu,
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -216,31 +281,43 @@ pub struct State {
     pub selected: Option<usize>,
     pub seconds: bool,
     pub macbook: bool,
+    pub spotlight_open: bool,
+    pub controls: Controls,
 }
 impl State {
     pub fn bar(&self) -> f32 {
         if self.macbook { 33. } else { 24. }
     }
     pub fn focus(&mut self, menu: Option<Menu>) {
+        if self.open != menu {
+            self.controls.leave();
+        }
         self.open = menu;
         self.selected = None;
     }
     pub fn step(&mut self, dir: isize) {
         let Some(menu) = self.open else { return };
         let items = menu.items();
-        let n = items.len() as isize;
+        let n = if menu.is_panel() {
+            self.controls.targets(menu).len()
+        } else {
+            items.len()
+        } as isize;
         let mut i = self
             .selected
             .map_or(if dir > 0 { -1 } else { 0 }, |i| i as isize);
         for _ in 0..n {
             i = (i + dir).rem_euclid(n);
-            if items[i as usize].enabled() {
+            if menu.is_panel() || items[i as usize].enabled() {
                 self.selected = Some(i as usize);
                 return;
             }
         }
     }
     pub fn activate(&mut self) -> Option<Action> {
+        if self.open?.is_panel() {
+            return self.widget().map(Action::Widget);
+        }
         let item = self.open?.items().get(self.selected?)?.1;
         if matches!(item, Separator | Disabled) {
             return None;
@@ -252,6 +329,60 @@ impl State {
             _ => {}
         }
         Some(item)
+    }
+    pub fn widget(&self) -> Option<Widget> {
+        let i = self.selected?;
+        Some(self.controls.targets(self.open?).get(i)?.id)
+    }
+    pub fn select_widget(&mut self, id: Widget) {
+        self.selected = self
+            .open
+            .and_then(|m| self.controls.targets(m).iter().position(|t| t.id == id));
+    }
+    /// The module that the open panel collapses into. The Wi-Fi panel can also
+    /// be opened on its own, from the menu bar.
+    pub fn expanded(&self) -> Option<Widget> {
+        let menu = self.open?;
+        menu.module()
+            .filter(|_| menu != Network || self.controls.from_center)
+    }
+    /// The menu bar item that the open panel belongs to.
+    pub fn tab(&self) -> Option<Menu> {
+        if self.expanded().is_some() {
+            return Some(Control);
+        }
+        self.open.map(Menu::tab)
+    }
+    pub fn dismiss(&mut self) {
+        if self.controls.editing {
+            self.controls.edit(Widget::Edit);
+            self.select_widget(Widget::Edit);
+        } else if let Some(module) = self.expanded() {
+            self.focus(Some(Control));
+            self.select_widget(module);
+        } else {
+            self.focus(None);
+        }
+    }
+    // Keep focus on the same control when a media session appears or a
+    // monitor starts reporting brightness. A stale index can select a switch.
+    pub fn update_status(&mut self, status: crate::controls::Status) {
+        let current = self.widget();
+        self.controls.status = status;
+        // A list grows or shrinks with the devices behind it.
+        if let Some(Bluetooth(_) | Sound(_)) = self.open {
+            self.open = self
+                .open
+                .and_then(Menu::module)
+                .and_then(|id| self.controls.panel(id));
+        }
+        if let Some(id) = current {
+            self.select_widget(id);
+            if self.selected.is_none() {
+                self.controls.pressed = None;
+                self.controls.drag = None;
+            }
+        }
     }
 }
 
@@ -301,21 +432,26 @@ impl Layout {
         }
         tabs.extend(status.into_iter().rev());
         let bar = state.bar();
-        let panel = tabs.iter().find(|t| Some(t.menu) == state.open).map(|t| {
-            let x = if [Network, Power, Search, Control, Time].contains(&t.menu) {
-                t.x + t.w - POPUP_WIDTH
-            } else {
-                t.x
+        let panel = state.open.and_then(|menu| {
+            let t = tabs.iter().find(|t| t.menu == menu.tab())?;
+            let x = match menu {
+                Apple => 5.,
+                Control => width - CONTROL_GAP - t.menu.width(),
+                _ if state.expanded().is_some() => width - 8. - menu.width(),
+                Network => t.x + t.w * 0.5 - 21.,
+                Power | Search | Time => t.x + t.w - t.menu.width(),
+                _ => t.x - 6.,
             };
-            Panel {
-                x: if t.menu == Apple {
-                    5.
-                } else {
-                    x.clamp(5., (width - POPUP_WIDTH - 5.).max(5.))
-                },
-                y: bar + GAP,
-                height: t.menu.height(),
-            }
+            Some(Panel {
+                x: x.clamp(5., (width - menu.width() - 5.).max(5.)),
+                y: bar
+                    + match menu {
+                        Control => CONTROL_GAP,
+                        _ if state.expanded().is_some() => 6.,
+                        _ => GAP,
+                    },
+                menu,
+            })
         });
         Self { tabs, bar, panel }
     }
@@ -328,9 +464,15 @@ impl Layout {
             .find(|t| x >= t.x && x < t.x + t.w)
             .map(|t| t.menu)
     }
-    pub fn row_at(&self, menu: Menu, x: f32, y: f32) -> Option<usize> {
+    pub fn row_at(&self, menu: Menu, controls: &Controls, x: f32, y: f32) -> Option<usize> {
         let p = self.panel?;
-        if x < p.x || x >= p.x + POPUP_WIDTH {
+        if menu.is_panel() {
+            return controls
+                .targets(menu)
+                .iter()
+                .position(|t| t.area.contains(x - p.x, y - p.y));
+        }
+        if x < p.x || x >= p.x + menu.width() {
             return None;
         }
         menu.rows()
@@ -343,7 +485,7 @@ impl Layout {
         let i = self
             .tabs
             .iter()
-            .position(|t| t.menu == menu)
+            .position(|t| t.menu == menu.tab())
             .unwrap_or_default();
         self.tabs[(i as isize + d).rem_euclid(self.tabs.len() as isize) as usize].menu
     }
@@ -422,17 +564,21 @@ mod tests {
                     state.focus(Some(t.menu));
                     let open = Layout::new(&state, width);
                     let p = open.panel.unwrap();
-                    assert!(p.x >= 0. && p.x + POPUP_WIDTH <= width);
+                    assert!(p.x >= 0. && p.x + p.menu.width() <= width);
                     for (i, y, item) in t.menu.rows() {
                         let hit = open.row_at(
                             t.menu,
+                            &state.controls,
                             pixel(p.x + 11.),
                             pixel(p.y + y + item.height() / 2.),
                         );
                         assert_eq!(hit, (item.enabled()).then_some(i));
                         assert!(fonts.width(item.0, false) < POPUP_WIDTH - 40.);
                     }
-                    assert_eq!(open.row_at(t.menu, p.x - 1., p.y + 10.), None);
+                    assert_eq!(
+                        open.row_at(t.menu, &state.controls, p.x - 1., p.y + 10.),
+                        None
+                    );
                 }
             }
         }
@@ -452,7 +598,7 @@ mod tests {
             Some(Panel {
                 x: 5.,
                 y: 34.,
-                height: 305.
+                menu: Apple
             })
         );
         assert_eq!(layout.tab_at(9., 10.), None);
@@ -474,6 +620,80 @@ mod tests {
         }
         let rounded = (80..96).any(|y| (10..26).any(|x| (1..255).contains(&at(x, y).alpha())));
         assert!(rounded, "hover corners must contain partial coverage");
+        // Effective uncovered pixels on each row of the 2x CleanShot corner.
+        // Check the whole transition into the horizontal/vertical tangents.
+        let expected = [
+            12.06, 7.86, 6.03, 4.77, 3.71, 2.87, 2.24, 1.59, 1.29, 0.83, 0.62, 0.47, 0.34, 0.25,
+            0.18, 0.13, 0.10, 0.08, 0.05, 0.03, 0.01,
+        ];
+        for (dy, expected) in expected.into_iter().enumerate() {
+            for top in [true, false] {
+                let y = if top { 80 + dy as u32 } else { 127 - dy as u32 };
+                for right in [true, false] {
+                    let inset: f32 = (0..23)
+                        .map(|i| {
+                            let x = if right { 447 - i } else { 10 + i };
+                            1. - at(x, y).alpha() as f32 / 255.
+                        })
+                        .sum();
+                    assert!(
+                        (inset - expected).abs() < 0.17,
+                        "corner at y={y}: {inset} instead of {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn active_titles_use_full_capsules_at_both_backing_scales() {
+        let fonts = Fonts::new();
+        for (scale, width) in [(1.25, 1400), (2., 2940)] {
+            for menu in [Apple, Finder, Network, Control] {
+                let state = State {
+                    open: Some(menu),
+                    macbook: true,
+                    ..Default::default()
+                };
+                let layout = Layout::new(&state, width as f32 / scale);
+                let tab = layout.tabs.iter().find(|t| t.menu == menu).unwrap();
+                let img =
+                    crate::paint::bar(width, scale, &layout, &state, "Sat Dec 26  3:28 PM", &fonts);
+                let left = (tab.x + (tab.w - tab.pill_width()) * 0.5) * scale;
+                let top = img.height() as f32 / 2. - 12. * scale;
+                let pixel = |x: f32, y: f32| {
+                    img.pixel((left + x * scale) as u32, (top + y * scale) as u32)
+                        .unwrap()
+                        .alpha()
+                };
+                assert_eq!(pixel(2., 2.), 0, "square corner on {menu:?}");
+                assert_eq!(pixel(2., 12.), 38);
+                assert_eq!(pixel(6., 4.), 38);
+                assert_eq!(pixel(12., 2.), 38);
+                assert_eq!(pixel(12., -1.), 0);
+                assert_eq!(pixel(1., 21.), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn media_changes_preserve_selected_device_and_drop_missing_targets() {
+        use crate::controls::{Status, Widget::*};
+        let mut state = State::default();
+        state.focus(Some(Control));
+        state.update_status(Status::sample());
+        state.select_widget(Volume);
+        let mut incoming = Status::sample();
+        incoming.media = Some(("Sample".into(), false));
+        state.update_status(incoming.clone());
+        assert_eq!(state.widget(), Some(Volume));
+        state.select_widget(Play);
+        assert_eq!(state.activate(), Some(Action::Widget(Play)));
+        state.controls.pressed = Some(Play);
+        incoming.media = None;
+        state.update_status(incoming);
+        assert_eq!(state.controls.pressed, None);
+        assert!(state.activate().is_none());
     }
 
     #[test]

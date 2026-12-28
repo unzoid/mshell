@@ -6,7 +6,8 @@ use windows::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
-const NOTIFY: u32 = WM_APP + 10;
+// Keep Explorer's callbacks outside the block reserved for shell commands.
+pub(crate) const NOTIFY: u32 = WM_APP + 0x100;
 
 pub struct Reservation {
     hwnd: HWND,

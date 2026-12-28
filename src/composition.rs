@@ -1,11 +1,13 @@
 //! An ordinary DesktopWindowTarget. Windows owns and refreshes the backdrop.
 //! Only our glyphs, controls and material highlights are uploaded by the app.
+use std::cell::RefCell;
+use std::collections::HashMap;
 use tiny_skia::Pixmap;
 use windows::Foundation::{IPropertyValue, PropertyValue, Size};
 use windows::Graphics::{DirectX::*, Effects::*};
 use windows::UI::Composition::{Desktop::DesktopWindowTarget, *};
 use windows::Win32::{
-    Foundation::{E_BOUNDS, E_INVALIDARG, HMODULE, HWND, POINT},
+    Foundation::{E_BOUNDS, E_INVALIDARG, HMODULE, HWND, POINT, RECT},
     Graphics::{
         Direct2D::{CLSID_D2D1ArithmeticComposite, CLSID_D2D1ColorMatrix, CLSID_D2D1GaussianBlur},
         Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
@@ -90,7 +92,7 @@ fn matrix(input: IGraphicsEffectSource, rows: [f32; 20]) -> Result<IGraphicsEffe
     .into())
 }
 
-fn brush(c: &Compositor, glass: &Glass) -> Result<CompositionEffectBrush> {
+fn glass_effect(glass: &Glass) -> Result<IGraphicsEffect> {
     let mut color = blurred(h!("Backdrop"), glass.sigma)?;
     // GPUI-Glass scales RGB by 1 - luminance * (1 - max_luminance).
     // A second source keeps this an effect tree. Neither input leaves the compositor.
@@ -114,35 +116,33 @@ fn brush(c: &Compositor, glass: &Glass) -> Result<CompositionEffectBrush> {
     let (s, k) = (glass.saturation, glass.black);
     let [r, g, b] = REC709.map(|v| v * (glass.white - k - s));
     #[rustfmt::skip]
-    let effect=matrix(color,[
+    let rows = [
         r+s,r,r,0., g,g+s,g,0., b,b,b+s,0., 0.,0.,0.,1., k,k,k,0.
-    ])?;
-    let brush = c.CreateEffectFactory(&effect)?.CreateBrush()?;
-    brush.SetSourceParameter(h!("Backdrop"), &c.CreateBackdropBrush()?)?;
-    if glass.compression > 0. {
-        brush.SetSourceParameter(h!("Gain"), &c.CreateBackdropBrush()?)?;
-    }
-    Ok(brush)
+    ];
+    matrix(color, rows)
 }
 
-/// Choose light or dark ink over the neighborhood of each label. The background
-/// is only a shader input, so uncovered pixels stay transparent.
-fn bar_brush(
-    c: &Compositor,
-    mask: &CompositionSurfaceBrush,
-    scale: f32,
-) -> Result<CompositionMaskBrush> {
+fn bar_effect(scale: f32) -> Result<IGraphicsEffect> {
     let [r, g, b] = [0.2126, 0.7152, 0.0722].map(|v| -10. * v);
     #[rustfmt::skip]
-    let effect=matrix(blurred(h!("Paper"),12.*scale)?,[
+    let rows = [
         r,r,r,0.,g,g,g,0.,b,b,b,0.,0.,0.,0.,1.,6.15,6.15,6.15,0.
-    ])?;
-    let ink = c.CreateEffectFactory(&effect)?.CreateBrush()?;
-    ink.SetSourceParameter(h!("Paper"), &c.CreateBackdropBrush()?)?;
-    let brush = c.CreateMaskBrush()?;
-    brush.SetMask(mask)?;
-    brush.SetSource(&ink)?;
-    Ok(brush)
+    ];
+    matrix(blurred(h!("Paper"), 12. * scale)?, rows)
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct GlassKey([u32; 5]);
+impl From<&Glass> for GlassKey {
+    fn from(g: &Glass) -> Self {
+        Self([
+            g.compression.to_bits(),
+            g.white.to_bits(),
+            g.black.to_bits(),
+            g.sigma.to_bits(),
+            g.saturation.to_bits(),
+        ])
+    }
 }
 
 pub struct Display {
@@ -151,20 +151,14 @@ pub struct Display {
     _target: DesktopWindowTarget,
     graphics: CompositionGraphicsDevice,
     context: ID3D11DeviceContext,
+    glass_effects: RefCell<HashMap<GlassKey, CompositionEffectFactory>>,
+    bar_effects: RefCell<HashMap<u32, CompositionEffectFactory>>,
 }
 
 impl Display {
     pub fn new(hwnd: HWND) -> Result<Self> {
-        let compositor = Compositor::new()?;
-        let target = unsafe {
-            compositor
-                .cast::<ICompositorDesktopInterop>()?
-                .CreateDesktopWindowTarget(hwnd, true)?
-        };
-        let root = compositor.CreateContainerVisual()?;
-        target.SetRoot(&root)?;
         let create = |driver| {
-            let (mut dev, mut ctx) = (None, None);
+            let mut dev = None;
             unsafe {
                 D3D11CreateDevice(
                     None,
@@ -175,13 +169,25 @@ impl Display {
                     D3D11_SDK_VERSION,
                     Some(&mut dev),
                     None,
-                    Some(&mut ctx),
+                    None,
                 )?
             };
-            Ok::<_, Error>((dev.unwrap(), ctx.unwrap()))
+            Ok::<_, Error>(dev.unwrap())
         };
-        let (device, context) =
-            create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))?;
+        let device = create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))?;
+        Self::new_with_device(hwnd, device)
+    }
+
+    pub fn new_with_device(hwnd: HWND, device: ID3D11Device) -> Result<Self> {
+        let compositor = Compositor::new()?;
+        let target = unsafe {
+            compositor
+                .cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(hwnd, true)?
+        };
+        let root = compositor.CreateContainerVisual()?;
+        target.SetRoot(&root)?;
+        let context = unsafe { device.GetImmediateContext()? };
         let graphics = unsafe {
             compositor
                 .cast::<ICompositorInterop>()?
@@ -193,7 +199,58 @@ impl Display {
             _target: target,
             graphics,
             context,
+            glass_effects: RefCell::new(HashMap::new()),
+            bar_effects: RefCell::new(HashMap::new()),
         })
+    }
+
+    fn glass_brush(&self, glass: &Glass) -> Result<CompositionEffectBrush> {
+        let key = GlassKey::from(glass);
+        let cached = self.glass_effects.borrow().get(&key).cloned();
+        let factory = match cached {
+            Some(factory) => factory,
+            None => {
+                let effect = glass_effect(glass)?;
+                let compiled = self.compositor.CreateEffectFactory(&effect)?;
+                self.glass_effects
+                    .borrow_mut()
+                    .insert(key, compiled.clone());
+                compiled
+            }
+        };
+        let brush = factory.CreateBrush()?;
+        let backdrop = self.compositor.CreateBackdropBrush()?;
+        brush.SetSourceParameter(h!("Backdrop"), &backdrop)?;
+        if glass.compression > 0. {
+            brush.SetSourceParameter(h!("Gain"), &backdrop)?;
+        }
+        Ok(brush)
+    }
+
+    /// Choose light or dark ink over the neighborhood of each label. The background
+    /// is only a shader input, so uncovered pixels stay transparent.
+    fn bar_brush(
+        &self,
+        mask: &CompositionSurfaceBrush,
+        scale: f32,
+    ) -> Result<CompositionMaskBrush> {
+        let key = scale.to_bits();
+        let cached = self.bar_effects.borrow().get(&key).cloned();
+        let factory = match cached {
+            Some(factory) => factory,
+            None => {
+                let effect = bar_effect(scale)?;
+                let compiled = self.compositor.CreateEffectFactory(&effect)?;
+                self.bar_effects.borrow_mut().insert(key, compiled.clone());
+                compiled
+            }
+        };
+        let ink = factory.CreateBrush()?;
+        ink.SetSourceParameter(h!("Paper"), &self.compositor.CreateBackdropBrush()?)?;
+        let brush = self.compositor.CreateMaskBrush()?;
+        brush.SetMask(mask)?;
+        brush.SetSource(&ink)?;
+        Ok(brush)
     }
     pub fn size(&self, w: i32, h: i32) -> Result<()> {
         self.root.SetSize(Vector2 {
@@ -227,21 +284,6 @@ impl Display {
             Z: 0.,
         })?;
         container.SetSize(size)?;
-        if let Some(glass) = glass {
-            let effect = c.CreateSpriteVisual()?;
-            effect.SetSize(size)?;
-            effect.SetBrush(&brush(c, &glass)?)?;
-            if glass.radius > 0. {
-                let shape = c.CreateRoundedRectangleGeometry()?;
-                shape.SetSize(size)?;
-                shape.SetCornerRadius(Vector2 {
-                    X: glass.radius,
-                    Y: glass.radius,
-                })?;
-                effect.SetClip(&c.CreateGeometricClipWithGeometry(&shape)?)?;
-            }
-            container.Children()?.InsertAtTop(&effect)?;
-        }
         let surface = self.graphics.CreateDrawingSurface(
             Size {
                 Width: size.X,
@@ -252,12 +294,17 @@ impl Display {
         )?;
         let sprite = c.CreateSpriteVisual()?;
         sprite.SetSize(size)?;
-        let brush = c.CreateSurfaceBrushWithSurface(&surface)?;
-        brush.SetStretch(CompositionStretch::None)?;
+        let pixels = c.CreateSurfaceBrushWithSurface(&surface)?;
+        pixels.SetStretch(CompositionStretch::None)?;
         if let Some(scale) = ink_scale {
-            sprite.SetBrush(&bar_brush(c, &brush, scale)?)?;
+            sprite.SetBrush(&self.bar_brush(&pixels, scale)?)?;
+        } else if let Some(glass) = glass {
+            let masked = c.CreateMaskBrush()?;
+            masked.SetSource(&self.glass_brush(&glass)?)?;
+            masked.SetMask(&pixels)?;
+            sprite.SetBrush(&masked)?;
         } else {
-            sprite.SetBrush(&brush)?;
+            sprite.SetBrush(&pixels)?;
         }
         container.Children()?.InsertAtTop(&sprite)?;
         let layer = Layer {
@@ -265,6 +312,7 @@ impl Display {
             container,
             surface,
             context: self.context.clone(),
+            scratch: RefCell::new(Vec::new()),
         };
         layer.update(image)?;
         self.root.Children()?.InsertAtTop(&layer.container)?;
@@ -277,29 +325,76 @@ pub struct Glass {
     pub black: f32,
     pub sigma: f32,
     pub saturation: f32,
-    pub radius: f32,
 }
 pub struct Layer {
     root: ContainerVisual,
     container: ContainerVisual,
     surface: CompositionDrawingSurface,
     context: ID3D11DeviceContext,
+    scratch: RefCell<Vec<u8>>,
 }
 impl Layer {
+    #[allow(dead_code)]
+    pub fn fade(&self, curve: crate::motion::Curve, from: f32, to: f32) -> Result<()> {
+        let animation = curve.animation(&self.container.Compositor()?, from, to)?;
+        self.container.StartAnimation(h!("Opacity"), &animation)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_opacity(&self, value: f32) -> Result<()> {
+        self.container.StopAnimation(h!("Opacity"))?;
+        self.container.SetOpacity(value)
+    }
+
+    #[allow(dead_code)]
+    pub fn origin(&self) -> Result<(i32, i32)> {
+        let pos = self.container.Offset()?;
+        Ok((pos.X as i32, pos.Y as i32))
+    }
+
     pub fn update(&self, image: &Pixmap) -> Result<()> {
+        self.upload(image, None)
+    }
+    #[allow(dead_code)]
+    pub fn update_strip(&self, top: i32, image: &Pixmap) -> Result<()> {
+        let rect = RECT {
+            left: 0,
+            top,
+            right: image.width() as i32,
+            bottom: top + image.height() as i32,
+        };
+        self.upload(image, Some(rect))
+    }
+    fn upload(&self, image: &Pixmap, rect: Option<RECT>) -> Result<()> {
         let size = self.surface.Size()?;
-        if (image.width(), image.height()) != (size.Width as u32, size.Height as u32) {
+        if image.width() != size.Width as u32
+            || match rect {
+                Some(r) => r.top < 0 || r.bottom > size.Height as i32,
+                None => image.height() != size.Height as u32,
+            }
+        {
             return Err(E_INVALIDARG.into());
         }
-        let mut data = image.data().to_vec();
-        for px in data.as_chunks_mut::<4>().0 {
-            px.swap(0, 2)
+        let src = image.data();
+        let mut scratch = self.scratch.borrow_mut();
+        if scratch.len() < src.len() {
+            scratch.resize(src.len(), 0);
+        }
+        let dst = &mut scratch[..src.len()];
+        for (dst_px, src_px) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            *dst_px = [src_px[2], src_px[1], src_px[0], src_px[3]];
         }
         let surface: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
         let mut offset = POINT::default();
         // BeginDraw can return a tile in a shared texture. Only touch the requested rectangle.
         unsafe {
-            let texture: ID3D11Texture2D = surface.BeginDraw(None, &mut offset)?;
+            let texture: ID3D11Texture2D =
+                surface.BeginDraw(rect.as_ref().map(std::ptr::from_ref), &mut offset)?;
             let (x, y) = (offset.x as u32, offset.y as u32);
             let area = D3D11_BOX {
                 left: x,
@@ -313,7 +408,7 @@ impl Layer {
                 &texture,
                 0,
                 Some(&area),
-                data.as_ptr().cast(),
+                dst.as_ptr().cast(),
                 image.width() * 4,
                 0,
             );

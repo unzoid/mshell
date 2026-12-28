@@ -18,10 +18,14 @@ struct Label {
 impl Ink {
     pub fn load() -> Option<Self> {
         let read = |file: &str| {
-            let path = std::env::current_exe()
+            std::env::current_exe()
                 .ok()
-                .and_then(|path| Some(path.parent()?.join(file)));
-            path.and_then(|path| Pixmap::load_png(path).ok())
+                .and_then(|exe| {
+                    exe.parent()?
+                        .ancestors()
+                        .take(5)
+                        .find_map(|dir| Pixmap::load_png(dir.join(file)).ok())
+                })
                 .or_else(|| Pixmap::load_png(file).ok())
         };
         let atlas = read("references/local/bar-alpha-topleft@2x.png")?;
@@ -109,6 +113,33 @@ impl Ink {
                     *pixel = pixel.map(|value| (a + ((255 - a) * value as u16 + 127) / 255) as u8);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_local_bar_assets_from_ancestor_exe_dir() {
+        let local = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("references/local/bar-alpha-topleft@2x.png");
+        if !local.exists() {
+            return;
+        }
+        // Test binaries live in target/<profile>/deps/, 3 levels below the crate
+        // root, so ancestor search must locate the assets without relying on CWD.
+        let ink = Ink::load().expect("expected local macOS bar assets via exe ancestors");
+        for menu in [
+            Menu::Apple,
+            Menu::Finder,
+            Menu::Network,
+            Menu::Power,
+            Menu::Search,
+            Menu::Control,
+        ] {
+            assert!(ink.has(menu), "missing bar ink for {menu:?}");
         }
     }
 }
