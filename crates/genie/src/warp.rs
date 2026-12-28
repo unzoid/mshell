@@ -1,4 +1,4 @@
-//! The long axis points towards the Dock. All coordinates are physical pixels.
+//! How a window bends on its way to the Dock below it. All coordinates are physical pixels.
 use std::f64::consts::PI;
 
 pub const GENIE_SECONDS: f64 = 0.5;
@@ -6,15 +6,6 @@ pub const SCALE_SECONDS: f64 = 0.2;
 const QUANTUM_MS: f64 = 50.;
 const BEND_POINTS: f64 = 16.;
 const SLIDE_POINTS: f64 = 2.;
-pub const BANDS: usize = 96;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Edge {
-    #[default]
-    Bottom,
-    Left,
-    Right,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Effect {
@@ -29,40 +20,6 @@ pub struct Rect {
     pub top: f64,
     pub right: f64,
     pub bottom: f64,
-}
-
-impl Rect {
-    pub fn towards(self, edge: Edge) -> Self {
-        match edge {
-            Edge::Bottom => self,
-            Edge::Right => Self {
-                left: self.top,
-                right: self.bottom,
-                top: self.left,
-                bottom: self.right,
-            },
-            Edge::Left => Self {
-                left: self.top,
-                right: self.bottom,
-                top: -self.right,
-                bottom: -self.left,
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Row {
-    pub y: f64,
-    pub left: f64,
-    pub right: f64,
-    pub v: f64,
-}
-
-#[derive(Debug)]
-pub struct Band {
-    pub start: Row,
-    pub end: Row,
 }
 
 fn mix(a: f64, b: f64, t: f64) -> f64 {
@@ -120,67 +77,69 @@ fn funnel(p: f64, w: Rect, t: Rect, point: f64) -> Funnel {
     }
 }
 
-/// A band is a trapezoid. Its two rows are shared exactly with its neighbours.
-/// The reference uses points. At 96 DPI each point is one screen pixel.
-pub fn warp(progress: f64, window: Rect, tile: Rect) -> impl Iterator<Item = Band> {
-    warp_at_scale(progress, window, tile, 1.)
+/// Rows of the window stay straight. Their ends lie on two curves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Shape {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+    /// How far the ends go at the lower end of the curves.
+    pub dl: f32,
+    pub dr: f32,
+    /// Where the curves begin, how long they are, and from where on they are straight.
+    pub from: f32,
+    pub long: f32,
+    pub until: f32,
 }
-pub(crate) fn warp_at_scale(
-    progress: f64,
-    window: Rect,
-    tile: Rect,
-    point: f64,
-) -> impl Iterator<Item = Band> {
+
+impl Shape {
+    /// The ends of a row. The shader does the same.
+    #[cfg(test)]
+    fn ends(&self, y: f64) -> (f64, f64) {
+        let k = if y < f64::from(self.until) {
+            ease((y - f64::from(self.from)) / f64::from(self.long))
+        } else {
+            1.
+        };
+        (
+            f64::from(self.left) + f64::from(self.dl) * k,
+            f64::from(self.right) + f64::from(self.dr) * k,
+        )
+    }
+}
+
+/// `point` is how many pixels a point has, which the durations were measured in.
+pub fn shape(progress: f64, window: Rect, tile: Rect, effect: Effect, point: f64) -> Shape {
     let p = progress.clamp(0., 1.);
     let d = tile.top - window.top;
     // There is no funnel when the Dock lies behind the window.
-    let f = (d > 0. && p > 0. && p < 1.).then(|| funnel(p, window, tile, point));
-    let rounded = (d / point).round().max(1.) * point;
-    let row = move |index: usize| {
-        let v = index as f64 / BANDS as f64;
-        if let Some(f) = &f {
-            let y = mix(f.top, f.bottom, v);
-            let k = if y < tile.top {
-                ease((y - window.top) / rounded)
-            } else {
-                1.
-            };
-            Row {
-                y,
-                left: window.left + f.dl * k,
-                right: window.right + f.dr * k,
-                v,
-            }
-        } else {
-            let b = scale(p, window, tile);
-            Row {
-                y: mix(b.start.y, b.end.y, v),
-                v,
-                ..b.start
-            }
-        }
-    };
-    (0..BANDS).map(move |i| Band {
-        start: row(i),
-        end: row(i + 1),
-    })
-}
-
-pub fn scale(progress: f64, window: Rect, tile: Rect) -> Band {
-    let t = ease(progress);
-    let row = |v| Row {
-        left: mix(window.left, tile.left, t),
-        right: mix(window.right, tile.right, t),
-        y: mix(
-            mix(window.top, tile.top, t),
-            mix(window.bottom, tile.bottom, t),
-            v,
-        ),
-        v,
-    };
-    Band {
-        start: row(0.),
-        end: row(1.),
+    if effect == Effect::Genie && d > 0. && p > 0. && p < 1. {
+        let f = funnel(p, window, tile, point);
+        return Shape {
+            top: f.top as f32,
+            bottom: f.bottom as f32,
+            left: window.left as f32,
+            right: window.right as f32,
+            dl: f.dl as f32,
+            dr: f.dr as f32,
+            from: window.top as f32,
+            long: ((d / point).round().max(1.) * point) as f32,
+            until: tile.top as f32,
+        };
+    }
+    let t = ease(p);
+    Shape {
+        top: mix(window.top, tile.top, t) as f32,
+        bottom: mix(window.bottom, tile.bottom, t) as f32,
+        left: mix(window.left, tile.left, t) as f32,
+        right: mix(window.right, tile.right, t) as f32,
+        dl: 0.,
+        dr: 0.,
+        from: 0.,
+        long: 1.,
+        until: f32::MIN,
     }
 }
 
@@ -188,66 +147,32 @@ pub fn scale(progress: f64, window: Rect, tile: Rect) -> Band {
 mod tests {
     use super::*;
     const W: Rect = Rect {
-        left: -1112.,
-        top: 102.,
-        right: -412.,
-        bottom: 613.,
+        left: 285.,
+        top: 178.,
+        right: 1185.,
+        bottom: 778.,
     };
     const T: Rect = Rect {
-        left: -240.,
-        top: 890.,
-        right: -150.,
-        bottom: 956.,
+        left: 966.,
+        top: 883.75,
+        right: 1034.,
+        bottom: 930.25,
     };
+
     #[test]
-    fn endpoints() {
-        for (t, r) in [(-0.2, W), (0., W), (1., T), (1.2, T)] {
-            let whole = scale(t, W, T);
-            assert_eq!(
-                whole.start,
-                Row {
-                    left: r.left,
-                    right: r.right,
-                    y: r.top,
-                    v: 0.
-                }
-            );
-            assert_eq!(
-                whole.end,
-                Row {
-                    left: r.left,
-                    right: r.right,
-                    y: r.bottom,
-                    v: 1.
-                }
-            );
-            assert_eq!(warp(t, W, T).next().unwrap().start, whole.start);
-            assert_eq!(warp(t, W, T).last().unwrap().end, whole.end);
-        }
-    }
-    #[test]
-    fn joined_and_ordered() {
-        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
-            for i in 0..=100 {
-                let mut last = None;
-                for Band { start, end } in warp(i as f64 / 100., W.towards(edge), T.towards(edge)) {
-                    if let Some(prev) = last {
-                        assert_eq!(start, prev);
-                    }
-                    assert!(start.v < end.v && start.y < end.y && start.left < start.right);
-                    last = Some(end);
-                }
+    fn it_begins_as_the_window_and_ends_as_the_tile() {
+        for effect in [Effect::Genie, Effect::Scale] {
+            for (t, r) in [(-0.2, W), (0., W), (1., T), (1.2, T)] {
+                let s = shape(t, W, T, effect, 1.);
+                assert_eq!(f64::from(s.top), r.top);
+                assert_eq!(f64::from(s.bottom), r.bottom);
+                assert_eq!(s.ends(s.bottom.into()), (r.left, r.right));
             }
         }
     }
+
     #[test]
     fn measured_mac_frames() {
-        let w = Rect {
-            left: 285.,
-            top: 178.,
-            right: 1185.,
-            bottom: 778.,
-        };
         for (ms, expected) in [
             (227.27, [219.64, 819.64, 678.21, -167.14]),
             (363.64, [673.71, 930.25, 690.63, -160.63]),
@@ -257,31 +182,29 @@ mod tests {
             let t = Rect {
                 left: 1000. - width / 2.,
                 right: 1000. + width / 2.,
-                top: 883.75,
-                bottom: 930.25,
+                ..T
             };
-            let f = funnel(p, w, t, 1.);
+            let f = funnel(p, W, t, 1.);
             for (actual, reference) in [f.top, f.bottom, f.dl, f.dr].into_iter().zip(expected) {
                 assert!((actual - reference).abs() < 0.01, "{actual} vs {reference}");
             }
-            let start = warp(p, w, t).next().unwrap().start;
-            let end = warp(p, w, t).last().unwrap().end;
-            assert_eq!(start.y, f.top);
-            assert_eq!(end.y, f.bottom);
-            assert!((end.left - w.left - f.dl * ease((end.y - w.top) / 706.)).abs() < 1e-8);
+            let s = shape(p, W, t, Effect::Genie, 1.);
+            let y = f64::from(s.top);
+            let left = W.left + f.dl * ease((y - W.top) / 706.);
+            assert!((s.ends(y).0 - left).abs() < 0.001);
         }
     }
+
     #[test]
-    fn overlapping_dock_and_tiny_displacements_are_finite() {
+    fn a_window_over_the_dock_still_has_a_shape() {
         for d in [0., 1., 200., 511.] {
             let t = Rect {
                 top: W.top + d,
                 bottom: W.top + d + 48.,
                 ..W
             };
-            for band in warp(0.65, W, t) {
-                assert!(band.start.left.is_finite() && band.start.y < band.end.y);
-            }
+            let s = shape(0.65, W, t, Effect::Genie, 1.);
+            assert!(s.top < s.bottom && s.ends(s.top.into()).0.is_finite());
         }
     }
 }

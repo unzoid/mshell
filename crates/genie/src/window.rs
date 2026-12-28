@@ -32,6 +32,9 @@ pub struct Source {
     pid: u32,
     thread: u32,
 }
+/// A handle is only a number. The window belongs to neither of our threads.
+unsafe impl Send for Source {}
+
 impl Source {
     pub fn get(hwnd: HWND) -> Self {
         let mut pid = 0;

@@ -46,20 +46,6 @@ pub fn device() -> Result<IDCompositionDesktopDevice> {
     }
 }
 pub struct Thumbnail(isize);
-impl Thumbnail {
-    pub fn freeze(&self) {
-        const FREEZE: u32 = 0x100000;
-        unsafe {
-            let _ = DwmUpdateThumbnailProperties(
-                self.0,
-                &DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: FREEZE,
-                    ..Default::default()
-                },
-            );
-        }
-    }
-}
 impl Drop for Thumbnail {
     fn drop(&mut self) {
         unsafe {
@@ -83,7 +69,7 @@ pub fn thumbnail(
     host: HWND,
     source: HWND,
     size: Vector2,
-) -> Result<(Thumbnail, Visual)> {
+) -> Result<(Thumbnail, IDCompositionVisual2)> {
     unsafe {
         let query = Thumbnail(DwmRegisterThumbnail(host, source)?);
         let dims = DwmQueryThumbnailSourceSize(query.0)?;
@@ -122,8 +108,7 @@ pub fn thumbnail(
         let child = IDCompositionVisual2::from_raw(raw);
         let container = dev.CreateVisual()?;
         container.AddVisual(&child, true, None)?;
-        let visual = container.cast::<Visual>()?;
-        visual.SetSize(size)?;
-        Ok((thumb, visual))
+        container.cast::<Visual>()?.SetSize(size)?;
+        Ok((thumb, container))
     }
 }

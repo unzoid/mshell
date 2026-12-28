@@ -15,6 +15,22 @@ pub const WINDOW: RECT = RECT {
     bottom: 460,
 };
 
+/// The whole of a large screen, which is what costs the most.
+pub const LARGE: RECT = RECT {
+    left: 0,
+    top: 41,
+    right: 2368,
+    bottom: 1221,
+};
+
+/// `GENIE_LARGE=1` makes the chart as large as [`LARGE`].
+pub fn window() -> RECT {
+    match std::env::var_os("GENIE_LARGE") {
+        Some(_) => LARGE,
+        None => WINDOW,
+    }
+}
+
 pub const SECOND: RECT = RECT {
     left: 610,
     right: 1090,
@@ -27,14 +43,16 @@ unsafe extern "system" fn paint(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(h, &mut ps);
                 SetBkMode(dc, TRANSPARENT);
+                let own = window();
+                let (wide, high) = ((own.right - own.left) / 12, (own.bottom - own.top) / 8);
                 SetTextColor(dc, COLORREF(0xffffff));
                 for v in 0..8 {
                     for u in 0..12 {
                         let mut cell = RECT {
-                            left: u * 40,
-                            top: v * 40,
-                            right: (u + 1) * 40,
-                            bottom: (v + 1) * 40,
+                            left: u * wide,
+                            top: v * high,
+                            right: (u + 1) * wide,
+                            bottom: (v + 1) * high,
                         };
                         let col = COLORREF(
                             (32 + u * 13
@@ -104,10 +122,10 @@ pub fn run(second: bool) -> Result<()> {
             class,
             class,
             WS_POPUP | WS_MINIMIZEBOX,
-            if second { SECOND.left } else { WINDOW.left },
-            WINDOW.top,
-            480,
-            320,
+            if second { SECOND.left } else { window().left },
+            window().top,
+            window().right - window().left,
+            window().bottom - window().top,
             None,
             None,
             Some(instance),

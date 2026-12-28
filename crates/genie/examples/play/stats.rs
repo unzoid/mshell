@@ -1,31 +1,30 @@
 use anyhow::Result;
+use std::time::Instant;
 use windows::Win32::{
     Foundation::*,
-    Graphics::Dwm::*,
-    System::{Performance::*, ProcessStatus::*, Threading::*},
+    System::{ProcessStatus::*, Threading::*},
 };
 
-pub fn qpc() -> i64 {
-    let (mut t, mut f) = (0, 0);
-    unsafe {
-        let _ = QueryPerformanceCounter(&mut t);
-        let _ = QueryPerformanceFrequency(&mut f);
-    }
-    (t as i128 * 10_000_000 / f.max(1) as i128) as i64
+/// How evenly the pictures of a flight came.
+pub fn frames(what: &str, asked: Instant, all: &[Instant]) {
+    let mut gaps: Vec<_> = all
+        .windows(2)
+        .map(|own| (own[1] - own[0]).as_secs_f64() * 1000.)
+        .collect();
+    gaps.sort_by(f64::total_cmp);
+    let (Some(first), Some(longest)) = (all.first(), gaps.last()) else {
+        return println!("{what}: nothing was drawn");
+    };
+    let at = |part: f64| gaps[(gaps.len() as f64 * part) as usize];
+    let took = first.saturating_duration_since(asked).as_secs_f64() * 1000.;
+    println!(
+        "{what}: {} pictures, the first after {took:.1} ms, p50 {:.2} p99 {:.2} longest {longest:.2} ms",
+        all.len(),
+        at(0.5),
+        at(0.99),
+    );
 }
 
-pub fn timing() -> Result<()> {
-    let mut info = DWM_TIMING_INFO {
-        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        DwmGetCompositionTimingInfo(HWND::default(), &mut info)?;
-    }
-    let (frame, vblank, refresh) = (info.cFrame, info.qpcVBlank, info.qpcRefreshPeriod);
-    println!("DWM frame {frame} vblank {vblank} refresh {refresh}");
-    Ok(())
-}
 pub struct Stats {
     cpu: u64,
     rss: usize,
@@ -45,24 +44,10 @@ impl Stats {
             })
         }
     }
-    pub fn report(&self, times: &[i64]) -> Result<()> {
+    pub fn report(&self) -> Result<()> {
         let now = Self::get()?;
-        let mut dt: Vec<_> = times
-            .windows(2)
-            .map(|p| (p[1] - p[0]) as f64 / 10000.)
-            .collect();
-        dt.sort_by(f64::total_cmp);
-        if !dt.is_empty() {
-            println!(
-                "{} ticks p50 {:.3} p95 {:.3} max {:.3} ms",
-                times.len(),
-                dt[dt.len() / 2],
-                dt[dt.len() * 95 / 100],
-                dt.last().unwrap()
-            );
-        }
         println!(
-            "CPU {:.1} ms working set {:.1} -> {:.1} MiB",
+            "CPU {:.1} ms, working set {:.1} to {:.1} MiB",
             (now.cpu - self.cpu) as f64 / 10000.,
             self.rss as f64 / 1048576.,
             now.rss as f64 / 1048576.

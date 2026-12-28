@@ -596,8 +596,8 @@ impl Dock {
 
     /// Windows no longer animates what the genie does.
     fn prepare(&mut self) {
-        let air = self.air.borrow();
-        let (Some(genie), Some(guard)) = (&air.genie, &mut self.guard) else {
+        let mut air = self.air.borrow_mut();
+        let (Some(genie), Some(guard)) = (&mut air.genie, &mut self.guard) else {
             return;
         };
         if self.waits.is_some() {
@@ -1050,7 +1050,6 @@ impl Dock {
         if let (Some(from), Some(genie)) = (from, &air.genie) {
             let done = lands(self.input, hwnd);
             genie.minimise(HWND(hwnd as *mut _), from, to, done);
-            air.keep_genie_out();
         }
     }
 
@@ -1074,7 +1073,6 @@ impl Dock {
         let air = self.air.borrow();
         if let Some(genie) = &air.genie {
             genie.restore(HWND(hwnd as *mut _), to, true, lands(self.input, hwnd));
-            air.keep_genie_out();
         }
     }
 
@@ -1695,7 +1693,7 @@ impl Dock {
 }
 
 /// What the genie calls at the end, maybe from inside of something else.
-fn lands(input: HWND, window: isize) -> Box<dyn FnOnce()> {
+fn lands(input: HWND, window: isize) -> genie::Done {
     let input = input.0 as isize;
     Box::new(move || post(input, LANDED, window as usize, 0))
 }
