@@ -862,9 +862,17 @@ pub struct Weather {
 }
 
 impl Weather {
-    pub fn spawn(notify: Arc<dyn Fn() + Send + Sync>, cache: Option<PathBuf>) -> Weather {
+    /// Begins with `place`. What was kept of another one isn't used.
+    pub fn spawn(
+        notify: Arc<dyn Fn() + Send + Sync>,
+        cache: Option<PathBuf>,
+        place: Option<Place>,
+    ) -> Weather {
         let now = unix_now();
-        let cached = cache.as_deref().and_then(|path| load_cache(path, now));
+        let cached = cache
+            .as_deref()
+            .and_then(|path| load_cache(path, now))
+            .filter(|own| Some(&own.place) == place.as_ref());
         let shared = Arc::new(Shared::new(notify));
         let (tx, rx) = mpsc::channel();
         let (search_tx, search_rx) = mpsc::channel();
@@ -888,6 +896,8 @@ impl Weather {
             worker.forecast = Some(forecast);
             worker.status = Status::Ready;
             worker.next = Some(Instant::now() + Duration::from_secs(wait));
+        } else if place.is_some() {
+            worker.set_place(&shared, place);
         }
         let (forecast_shared, search_shared) = (shared.clone(), shared.clone());
         let forecast_cache = cache;
@@ -1628,7 +1638,7 @@ mod tests {
     #[test]
     fn spawn_without_a_place_is_off_and_silent() {
         let (notes, notify) = counter();
-        let weather = Weather::spawn(notify, None);
+        let weather = Weather::spawn(notify, None, None);
         let clone = weather.clone();
         drop(weather);
         std::thread::sleep(Duration::from_millis(30));
@@ -1656,7 +1666,7 @@ mod tests {
         forecast.fetched = unix_now();
         write_cache(&Some(path.clone()), &forecast);
         let (notes, notify) = counter();
-        let weather = Weather::spawn(notify, Some(path.clone()));
+        let weather = Weather::spawn(notify, Some(path.clone()), Some(forecast.place.clone()));
         assert_eq!(
             (
                 weather.status(),
@@ -1686,11 +1696,27 @@ mod tests {
         let mut forecast = Forecast::sample();
         forecast.fetched = unix_now() - 7 * 3600;
         write_cache(&Some(path.clone()), &forecast);
-        let weather = Weather::spawn(Arc::new(|| {}), Some(path.clone()));
+        let weather = Weather::spawn(Arc::new(|| {}), Some(path.clone()), None);
         assert_eq!(
             (weather.status(), weather.latest().is_some(), path.exists()),
             (Status::Off, false, true)
         );
+    }
+
+    #[test]
+    fn what_was_kept_of_another_place_asks_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weather.json");
+        let mut forecast = Forecast::sample();
+        // This one would be asked for again at once.
+        forecast.fetched = unix_now() - 3600;
+        write_cache(&Some(path.clone()), &forecast);
+        let (notes, notify) = counter();
+        let weather = Weather::spawn(notify, Some(path), None);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(weather.status(), Status::Off);
+        assert!(weather.latest().is_none());
+        assert_eq!(notes.load(Ordering::SeqCst), 0);
     }
 
     type Find = Arc<dyn Fn(&str) -> Option<Vec<Place>> + Send + Sync>;
@@ -1855,7 +1881,7 @@ mod tests {
     fn live_open_meteo_amsterdam() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = dir.path().join("weather.json");
-        let weather = Weather::spawn(Arc::new(|| {}), Some(cache.clone()));
+        let weather = Weather::spawn(Arc::new(|| {}), Some(cache.clone()), None);
         assert_eq!(
             (weather.status(), weather.latest().is_some()),
             (Status::Off, false)
@@ -1902,7 +1928,11 @@ mod tests {
         assert!(f.hours[0].epoch > f.fetched - 3600 && f.hours[0].epoch <= f.fetched + 3600);
         assert!(cache.exists());
 
-        let second = Weather::spawn(Arc::new(|| {}), Some(cache.clone()));
+        let second = Weather::spawn(
+            Arc::new(|| {}),
+            Some(cache.clone()),
+            weather.latest().map(|own| own.place.clone()),
+        );
         println!(
             "cache at start: latest={} status={:?}",
             second.latest().is_some(),

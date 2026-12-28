@@ -83,21 +83,16 @@ impl Settings {
     pub fn load() -> Self {
         let kept = file().and_then(|file| std::fs::read_to_string(file).ok());
         let own = kept.and_then(|own| serde_json::from_str(&own).ok());
-        own.map_or_else(
-            || Self {
-                pins: apps::pinned(),
-                ..Self::default()
-            },
-            |own| Self::read(&own),
-        )
+        let own: Value = own.unwrap_or_default();
+        let mut all = Self::read(&own);
+        if own["apps"].is_null() {
+            all.pins = apps::pinned();
+        }
+        all
     }
 
     pub fn save(&self) {
-        let own = self.write();
-        let done = file().ok_or_else(|| std::io::ErrorKind::NotFound.into());
-        if let Err(error) = done.and_then(|file| replace(&file, &format!("{own:#}"))) {
-            eprintln!("The settings of the Dock were not saved: {error}");
-        }
+        keep_in_file(self.write());
     }
 
     pub fn look(&self) -> Look {
@@ -172,11 +167,7 @@ impl Settings {
     }
 
     fn write(&self) -> Value {
-        let [r, g, b] = self.tint;
-        let icons = Icons::ALL.iter().find(|own| own.0 == self.icons);
-        json!({
-            "icons": icons.map(|own| own.1),
-            "tint": format!("#{r:02x}{g:02x}{b:02x}"),
+        let mut own = json!({
             "size": self.tile,
             "magnification": self.magnifies,
             "magnified_size": self.large,
@@ -184,7 +175,13 @@ impl Settings {
             "genie": self.genie,
             "hide_windows_taskbar": self.replaces,
             "apps": self.pins.iter().map(write_app).collect::<Vec<_>>(),
-        })
+        });
+        if let (Value::Object(own), Value::Object(look)) =
+            (&mut own, write_look(self.icons, self.tint))
+        {
+            own.extend(look);
+        }
+        own
     }
 }
 
@@ -216,8 +213,49 @@ fn write_app(own: &App) -> Value {
     })
 }
 
+fn keep_in_file(own: Value) {
+    let done = file().ok_or_else(|| std::io::ErrorKind::NotFound.into());
+    if let Err(error) = done.and_then(|file| keep(&file, own)) {
+        eprintln!("The settings of the Dock were not saved: {error}");
+    }
+}
+
+/// Only these two, for when there is no Dock.
+pub fn save_look(icons: Icons, tint: [u8; 3]) {
+    keep_in_file(write_look(icons, tint));
+}
+
+fn write_look(icons: Icons, [r, g, b]: [u8; 3]) -> Value {
+    let icons = Icons::ALL.iter().find(|own| own.0 == icons);
+    json!({
+        "icons": icons.map(|own| own.1),
+        "tint": format!("#{r:02x}{g:02x}{b:02x}"),
+    })
+}
+
+/// Puts these into the file. All else that is there stays, and if it can't be understood there
+/// will be a copy beside it.
+pub(crate) fn keep(file: &Path, own: Value) -> std::io::Result<()> {
+    let mut whole = match std::fs::read(file) {
+        Ok(text) => match serde_json::from_slice(&text) {
+            Ok(Value::Object(all)) => all,
+            _ => {
+                std::fs::copy(file, file.with_extension("broken.json"))?;
+                Default::default()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        // It may be fine, so it isn't written over.
+        Err(error) => return Err(error),
+    };
+    if let Value::Object(own) = own {
+        whole.extend(own);
+    }
+    replace(file, &format!("{:#}", Value::Object(whole)))
+}
+
 /// The file is the one before or the new one, whatever happens.
-pub(crate) fn replace(file: &Path, text: &str) -> std::io::Result<()> {
+fn replace(file: &Path, text: &str) -> std::io::Result<()> {
     let folder = file.parent().ok_or(std::io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(folder)?;
     let new = tempfile::NamedTempFile::new_in(folder)?;
@@ -229,6 +267,21 @@ pub(crate) fn replace(file: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_keeps_what_is_not_ours_and_a_broken_one_has_a_copy() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("dock.json");
+        std::fs::write(&file, r#"{"later": 1, "size": 40}"#).unwrap();
+        keep(&file, json!({"size": 60})).unwrap();
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(read(), json!({"later": 1, "size": 60}));
+        std::fs::write(&file, "{ half").unwrap();
+        keep(&file, json!({"size": 70})).unwrap();
+        assert_eq!(read(), json!({"size": 70}));
+        let copy = std::fs::read_to_string(folder.path().join("dock.broken.json"));
+        assert_eq!(copy.unwrap(), "{ half");
+    }
 
     #[test]
     fn what_was_kept_comes_back() {

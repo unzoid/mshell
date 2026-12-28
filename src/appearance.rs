@@ -169,9 +169,8 @@ impl AppearanceView {
                 TextFieldEvent::Changed => {
                     let words = city.read(cx).text().trim().to_owned();
                     own.seeks = !words.is_empty() && words != name(&own.prefs);
-                    if own.seeks {
-                        widgets::weather().search(&words);
-                    }
+                    // Nothing to look for ends what was about to be asked.
+                    widgets::weather().search(if own.seeks { &words } else { "" });
                 }
                 TextFieldEvent::Submitted => {
                     if let Some(first) = own.found(cx).first() {
@@ -180,6 +179,7 @@ impl AppearanceView {
                 }
                 TextFieldEvent::Cancelled => {
                     own.seeks = false;
+                    widgets::weather().search("");
                     city.update(cx, |city, cx| city.set_text(name(&own.prefs), cx));
                 }
             }
@@ -860,7 +860,18 @@ impl Render for AppearanceView {
                             .child(div().w(px(170.)).child(self.side.clone())),
                     )
                     .child(separator())
-                    .child(line().child(words("Weather For")).child(city));
+                    .child(
+                        line()
+                            .child(
+                                div().child(words("Weather For")).child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(white().opacity(0.55))
+                                        .child("Open-Meteo gets what you type and the place"),
+                                ),
+                            )
+                            .child(city),
+                    );
             }
         }
         let light = |id: &'static str, on: u32| {
@@ -900,6 +911,7 @@ impl Render for AppearanceView {
             );
         if self.held && !window.is_window_active() {
             self.held = false;
+            prefs::save();
         }
         div()
             .track_focus(&self.focus)
@@ -907,12 +919,22 @@ impl Render for AppearanceView {
             .font(uiui::font())
             .text_color(white().opacity(0.9))
             .bg(rgb(GROUND))
-            .child(title)
-            .child(glass)
-            .child(heading("Theme"))
-            .child(theme)
-            .child(heading("Desktop"))
-            .child(more)
+            .flex()
+            .flex_col()
+            .child(title.flex_none())
+            .child(
+                // A small screen has less room than all of it.
+                div()
+                    .id("all")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(glass)
+                    .child(heading("Theme"))
+                    .child(theme)
+                    .child(heading("Desktop"))
+                    .child(more.mb(px(20.))),
+            )
             .on_mouse_move(cx.listener(|own, event: &MouseMoveEvent, _, cx| {
                 if !own.held {
                     return;

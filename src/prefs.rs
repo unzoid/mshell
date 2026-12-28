@@ -2,7 +2,7 @@
 //! by a message when it changes, and then looks here.
 use crate::{
     clarity,
-    dock::settings::{Icons, Settings, replace},
+    dock::settings::{Icons, Settings, keep, save_look},
     widgets::weather::Place,
 };
 use serde_json::{Value, json};
@@ -60,15 +60,12 @@ impl Default for Prefs {
 
 struct Kept {
     prefs: Prefs,
-    /// All of the file, with what a newer version put there.
-    whole: Value,
     listeners: Vec<isize>,
 }
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(|| {
     Mutex::new(Kept {
         prefs: Prefs::default(),
-        whole: json!({}),
         listeners: Vec::new(),
     })
 });
@@ -99,7 +96,6 @@ pub fn load() {
         tint: dock.tint,
         ..read(&whole)
     };
-    own.whole = whole;
     clarity::set_level(own.prefs.glass);
 }
 
@@ -149,15 +145,17 @@ fn read(own: &Value) -> Prefs {
     }
 }
 
-fn write(own: &Prefs, whole: &mut Value) {
-    whole["liquid_glass"] = json!((own.glass * 1000.).round() / 1000.);
-    whole["widgets"] = json!(own.widgets);
-    whole["widgets_side"] = json!(match own.side {
-        Side::Left => "left",
-        Side::Right => "right",
-    });
-    whole["weather_place"] = own.place.as_ref().map_or(Value::Null, Place::to_json);
-    whole["right_click"] = json!(own.right_click);
+fn write(own: &Prefs) -> Value {
+    json!({
+        "liquid_glass": (own.glass * 1000.).round() / 1000.,
+        "widgets": own.widgets,
+        "widgets_side": match own.side {
+            Side::Left => "left",
+            Side::Right => "right",
+        },
+        "weather_place": own.place.as_ref().map(Place::to_json),
+        "right_click": own.right_click,
+    })
 }
 
 pub fn get() -> Prefs {
@@ -200,14 +198,10 @@ pub fn tell() {
 }
 
 pub fn save() {
-    let text = {
-        let mut own = kept();
-        let Kept { prefs, whole, .. } = &mut *own;
-        write(prefs, whole);
-        format!("{whole:#}")
-    };
+    let own = get();
+    save_look(own.icons, own.tint);
     let done = file().ok_or_else(|| std::io::ErrorKind::NotFound.into());
-    if let Err(error) = done.and_then(|file| replace(&file, &text)) {
+    if let Err(error) = done.and_then(|file| keep(&file, write(&own))) {
         eprintln!("The settings were not saved: {error}");
     }
 }
@@ -217,22 +211,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_was_kept_comes_back_with_what_a_newer_one_put_there() {
+    fn what_was_kept_comes_back() {
         let own = Prefs {
             glass: 0.25,
             widgets: false,
             right_click: false,
             ..Prefs::default()
         };
-        let mut whole = json!({"later": [1, 2], "widgets": true});
-        write(&own, &mut whole);
-        assert_eq!(read(&whole), own);
-        assert_eq!(whole["later"], json!([1, 2]));
+        assert_eq!(read(&write(&own)), own);
     }
 
     #[test]
     fn nonsense_in_the_file_is_left_out() {
-        let own = read(&json!({"liquid_glass": 7, "widgets": "no", "right_click": null}));
+        let own = read(
+            &json!({"liquid_glass": 7, "widgets": "no", "right_click": null, "widgets_side": "left"}),
+        );
         assert_eq!(
             own,
             Prefs {

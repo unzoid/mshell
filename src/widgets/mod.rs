@@ -25,10 +25,10 @@ use windows::Win32::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         HiDpi::GetDpiForSystem,
         WindowsAndMessaging::{
-            EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, GetClassNameW, GetForegroundWindow,
-            GetSystemMetrics, GetWindow, HWND_BOTTOM, HWND_TOP, SM_CXSCREEN, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
-            WINEVENT_OUTOFCONTEXT,
+            EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
+            GetSystemMetrics, GetWindow, GetWindowLongPtrW, HWND_BOTTOM, HWND_TOP, SM_CXSCREEN,
+            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
+            WINEVENT_OUTOFCONTEXT, WS_EX_TOPMOST,
         },
     },
 };
@@ -46,7 +46,11 @@ fn cache() -> Option<PathBuf> {
 /// before that.
 pub fn weather() -> &'static Weather {
     static OWN: OnceLock<Weather> = OnceLock::new();
-    OWN.get_or_init(|| Weather::spawn(Arc::new(prefs::tell), cache()))
+    OWN.get_or_init(|| {
+        let own = prefs::get();
+        let place = own.place.filter(|_| own.widgets);
+        Weather::spawn(Arc::new(prefs::tell), cache(), place)
+    })
 }
 
 type Slot = Rc<RefCell<Option<Overlay<WidgetsView>>>>;
@@ -166,6 +170,11 @@ impl Widgets {
             if matches!(name.as_str(), "Progman" | "WorkerW") {
                 let before = GetWindow(front, GW_HWNDPREV).ok();
                 if before != Some(hwnd) {
+                    // Behind one that is always in front it would be one of those too.
+                    let always = |own: &HWND| {
+                        GetWindowLongPtrW(*own, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
+                    };
+                    let before = before.filter(|own| !always(own));
                     let _ = SetWindowPos(hwnd, Some(before.unwrap_or(HWND_TOP)), 0, 0, 0, 0, how);
                     self.raised.set(true);
                 }

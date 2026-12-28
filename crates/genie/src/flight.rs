@@ -84,10 +84,26 @@ impl Runtime {
         }
     }
 }
+/// The queue ends with messages to its own thread.
+fn drain(queue: &DispatcherQueueController) {
+    let Ok(ends) = queue.ShutdownQueueAsync() else {
+        return;
+    };
+    let since = Instant::now();
+    while ends.Status().is_ok_and(|own| own.0 == 0) && since.elapsed() < Duration::from_secs(1) {
+        unsafe {
+            MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
 impl Drop for Runtime {
     fn drop(&mut self) {
         if let Some(queue) = self.0.take() {
-            let _ = queue.ShutdownQueueAsync();
+            drain(&queue);
         }
         unsafe {
             RoUninitialize();
@@ -297,17 +313,21 @@ impl Sky {
         let overlay = Overlay::new(
             &self.dev,
             &self.painter,
-            host,
+            &host,
             start.source.hwnd,
             ((w.right - w.left) as u32, (w.bottom - w.top) as u32),
             if start.restore.is_some() { t } else { w },
             around(w, wide(t)),
-        )
-        .inspect_err(|_| {
-            // Its window went with it.
-            self.hosts.extend(Host::new(&self.dev));
-        })?;
-        Ok((overlay, point))
+        );
+        match overlay {
+            Ok(own) => Ok((own.keep(host), point)),
+            Err(error) => {
+                // The Dock only knows the windows that were there from the start.
+                host.rest();
+                self.hosts.push(host);
+                Err(error)
+            }
+        }
     }
 
     fn draw(&mut self) {

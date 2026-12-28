@@ -332,7 +332,7 @@ fn open_now(app: &App) {
     match &app.launch {
         Launch::Id(id) => {
             // An app id that `shell:AppsFolder` does not know still has its program to fall back on.
-            if win_ops::open_aumid(id).is_err()
+            if win_ops::open_aumid_now(id).is_err()
                 && let Some(program) = app.program.as_ref().filter(|p| is_exe(p))
             {
                 let _ = win_ops::open_path(&program.to_string_lossy());

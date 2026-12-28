@@ -43,7 +43,8 @@ struct Wall {
 
 pub struct Ground {
     source: Arc<StaticBackdrop>,
-    seen: Mutex<Option<(Wall, CaptureRect)>>,
+    /// What is shown, and whether its file could be read.
+    seen: Mutex<Option<(Wall, CaptureRect, bool)>>,
     busy: AtomicBool,
     fresh: AtomicBool,
     /// Another picture is there.
@@ -104,14 +105,36 @@ impl Ground {
     }
 
     fn read(&self, area: CaptureRect) -> Result<bool> {
-        let wall = wall(area)?;
-        let now = Some((wall, area));
-        if *self.seen.lock().unwrap() == now {
+        self.show(wall(area)?, area)
+    }
+
+    /// Whether there is another picture now.
+    fn show(&self, wall: Wall, area: CaptureRect) -> Result<bool> {
+        let mut seen = self.seen.lock().unwrap();
+        let same = seen
+            .as_ref()
+            .filter(|own| (&own.0, own.1) == (&wall, area))
+            .map(|own| own.2);
+        if same == Some(true) {
             return Ok(false);
         }
-        let picture = draw(&now.as_ref().unwrap().0, area)?;
+        let picture = draw(&wall, area);
+        let whole = picture.is_ok();
+        let picture = match picture {
+            Ok(own) => own,
+            // It is tried again with the next look.
+            Err(_) if same.is_some() => return Ok(false),
+            Err(error) => {
+                eprintln!("The wallpaper can't be read: {error}");
+                let plain = Wall {
+                    file: None,
+                    ..wall.clone()
+                };
+                draw(&plain, area)?
+            }
+        };
         self.source.set_region(&picture, 0, 0, area.w, area.h);
-        *self.seen.lock().unwrap() = now;
+        *seen = Some((wall, area, whole));
         Ok(true)
     }
 }
@@ -284,6 +307,32 @@ mod tests {
         assert_eq!(own(DWPOS_STRETCH), (0., 0., 200., 100.));
         assert_eq!(own(DWPOS_CENTER), (-100., 0., 400., 100.));
         assert_eq!(own(DWPOS_TILE), (0., 0., 400., 100.));
+    }
+
+    #[test]
+    fn a_file_that_is_gone_leaves_the_plain_color() {
+        let ground = Ground::new(|| ());
+        let wall = Wall {
+            file: Some(("Z:/nothing/here.png".into(), None)),
+            how: DWPOS_CENTER,
+            color: 0x0030_2010,
+            screen: (0, 0, 100, 100),
+        };
+        let area = CaptureRect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+        };
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+        assert!(ground.show(wall.clone(), area).unwrap());
+        assert!(!ground.show(wall, area).unwrap());
+        let mut first = [0; 4];
+        use crate::overlay::FrameSource as _;
+        ground
+            .source
+            .with_latest(&mut |own| first.copy_from_slice(&own.bgra[..4]));
+        assert_eq!(first, [0x30, 0x20, 0x10, 255]);
     }
 
     #[test]

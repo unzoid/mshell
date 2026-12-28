@@ -271,6 +271,10 @@ impl MenuView {
         self.holds = own
             .filter(|_| self.is_open())
             .find_map(|(level, own)| Some((level, own.slider(at)?)));
+        if self.holds.is_some() {
+            // A menu that was about to open would take the slider away.
+            self.waits = None;
+        }
         self.slide(at, cx)
     }
 
@@ -278,6 +282,9 @@ impl MenuView {
     pub fn slide(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<f64> {
         let (level, row) = self.holds?;
         let own = self.levels.get_mut(level)?;
+        if !matches!(own.rows.get(row), Some(Row::Slider(_))) {
+            return None;
+        }
         let stands = own.stands(at.x);
         own.rows[row] = Row::Slider(stands);
         self.stands = Some(stands);

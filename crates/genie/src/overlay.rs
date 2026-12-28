@@ -77,6 +77,13 @@ impl Host {
             Ok(host)
         }
     }
+    /// Shows nothing, until it is used again.
+    pub fn rest(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = self.target.SetRoot(None);
+        }
+    }
     fn place(&self, r: RECT) -> Result<()> {
         unsafe {
             SetWindowPos(
@@ -126,7 +133,7 @@ impl Overlay {
     pub fn new(
         dev: &IDCompositionDesktopDevice,
         painter: &Painter,
-        host: Host,
+        host: &Host,
         source: HWND,
         size: (u32, u32),
         at: RECT,
@@ -173,7 +180,7 @@ impl Overlay {
             dev.Commit()?;
             session.StartCapture()?;
             Ok(Self {
-                host: Some(host),
+                host: None,
                 root,
                 surface,
                 live: Some(Live {
@@ -187,6 +194,12 @@ impl Overlay {
                 bounds,
             })
         }
+    }
+
+    /// Gives the window back at the end.
+    pub fn keep(mut self, host: Host) -> Self {
+        self.host = Some(host);
+        self
     }
 
     /// Whether there is a picture to bend now.
@@ -249,10 +262,7 @@ impl Overlay {
     /// Ends it. The window can be used again.
     pub fn close(mut self) -> Option<Host> {
         let host = self.host.take()?;
-        unsafe {
-            let _ = ShowWindow(host.hwnd, SW_HIDE);
-            let _ = host.target.SetRoot(None);
-        }
+        host.rest();
         Some(host)
     }
 }

@@ -93,7 +93,7 @@ Choose Appearance… in the Finder or View menu, or in the menu of the Dock's di
 - **Liquid Glass** goes from very clear on the left, over the default in the middle, to almost solid on the right. It changes the blur of the menus, panels, Control Center, Dock, Spotlight, widgets and the right-click menu at once. The colour of the glass stays as it is, like on macOS.
 - **Icon & widget style** is Default, Dark, Clear or Tinted, for the Dock and the widgets.
 - **Show Widgets** puts the weather, a clock and the month on the desktop, below all windows. They let clicks through and never take the focus. The glass shows the wallpaper file of Windows, so an animated wallpaper of another app isn't seen in it. They are on the left when the desktop has no icons, otherwise on the right, and only on the main screen.
-- **Weather For** is the city. Nothing is requested before there is one. A city that was chosen in the taskbar of widgets is taken over. The forecast comes from [Open-Meteo](https://open-meteo.com), which gets the coordinates of the city. Degrees follow the region of Windows.
+- **Weather For** is the city. Nothing is requested before you type or choose one. [Open-Meteo](https://open-meteo.com) gets what you type here to look for cities, and then the coordinates of the one you choose. A city that was chosen in the taskbar of widgets is taken over. Degrees follow the region of Windows.
 - **Mac Menu on Right-Click** shows the commands of Explorer in a glass menu, on the desktop and in Explorer windows.
 
 The choices are kept in `%LOCALAPPDATA%\Glass Shell\shell.json`.

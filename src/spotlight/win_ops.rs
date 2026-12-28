@@ -1248,18 +1248,25 @@ pub fn open_path(path: &str) -> Result<(), String> {
 }
 
 /// Launch a UWP / Store / packaged app by its AUMID (`shell:AppsFolder\<aumid>`).
-#[allow(dead_code)]
 pub fn open_aumid(aumid: &str) -> Result<(), String> {
+    shell_execute("open", &app_target(aumid)?, "")
+}
+
+/// This waits, and says whether it worked, so it is not for the thread of the windows.
+pub fn open_aumid_now(aumid: &str) -> Result<(), String> {
+    shell_execute_now("open", &app_target(aumid)?, "")
+}
+
+fn app_target(aumid: &str) -> Result<String, String> {
     let trimmed = aumid.trim();
     if trimmed.is_empty() {
         return Err("Empty AUMID".to_string());
     }
-    let target = if trimmed.to_ascii_lowercase().starts_with("shell:") {
+    Ok(if trimmed.to_ascii_lowercase().starts_with("shell:") {
         trimmed.to_string()
     } else {
         format!("shell:AppsFolder\\{trimmed}")
-    };
-    shell_execute("open", &target, "")
+    })
 }
 
 /// Open a URL in the user's default web browser.
