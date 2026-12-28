@@ -65,6 +65,7 @@ impl Film {
     pub fn new(ground: &Pixmap, metrics: Metrics) -> Self {
         let scale = std::env::var("GLASS_SCALE").map_or(2., |own| own.parse().unwrap());
         let view = (ground.width() as f32 / 2., ground.height() as f32 / 2.);
+        let pixels = |own: f32| (own * scale).round() as u32;
         let mut app = TestAppContext::builder()
             .with_text_system(gpui_platform::current_text_system())
             .with_renderer_factory(gpui_platform::current_headless_renderer)
@@ -100,7 +101,7 @@ impl Film {
             dock,
             menu,
             handle: handle.into(),
-            size: ((view.0 * scale) as u32, (view.1 * scale) as u32),
+            size: (pixels(view.0), pixels(view.1)),
             scale,
             metrics,
         }
