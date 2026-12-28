@@ -1,0 +1,99 @@
+use crate::{
+    Look, Shade,
+    color::{Rgb, high, mix},
+    plate::Edge,
+    texture::Texture,
+};
+use tiny_skia::Pixmap;
+
+struct Glass {
+    ground: Rgb,
+    opacity: f32,
+    ink: Rgb,
+    tinted_dark: bool,
+}
+
+impl Glass {
+    fn new(look: Look) -> Option<Self> {
+        let (ground, opacity, ink) = match look {
+            Look::Clear(Shade::Dark) => ([0.; 3], 0.54, [255.; 3]),
+            Look::Tinted(Shade::Dark, tint) => ([0.; 3], 0.54, tint.map(f32::from)),
+            Look::Clear(Shade::Light) => ([127.5; 3], 0.64, [255.; 3]),
+            Look::Tinted(Shade::Light, tint) => {
+                // IconKit mixes nine tenths of the tint with middle grey in linear light.
+                let plate = tint.map(|c| {
+                    let linear = ((c as f32 / 255. + 0.055) / 1.055).powf(2.4);
+                    255. * (1.055 * (0.9 * linear + 0.1 * 0.214).powf(1. / 2.4) - 0.055)
+                });
+                (plate, 0.82, [255.; 3])
+            }
+            _ => return None,
+        };
+        Some(Self {
+            ground,
+            opacity,
+            ink,
+            tinted_dark: matches!(look, Look::Tinted(Shade::Dark, _)),
+        })
+    }
+
+    fn pixel(&self, mono: f32, y: f32, rim: f32) -> (Rgb, f32) {
+        let strength = if self.tinted_dark {
+            let plate = 0.15 * (1. - y);
+            (mono * (1.06 - 0.60 * y * y) + plate * (1. - mono) + 0.70 * rim).min(1.12)
+        } else {
+            (mono * (0.8506 * 1.087 - 0.46 * y * y) + 0.20 * rim).min(1.)
+        };
+        // White at alpha v over b gives v + b(1-v), exactly Screen.
+        // For a colour, use the brightest channel to keep RGB premultiplied.
+        let ink = self.ink.map(|c| (c * strength).min(255.));
+        let a = high(ink) / 255.;
+        let behind = self.opacity * (1. - a);
+        (
+            std::array::from_fn(|i| ink[i] + self.ground[i] * behind),
+            a + behind,
+        )
+    }
+}
+
+pub fn paint(texture: &Texture, look: Look, art: &mut Pixmap) {
+    let side = art.width();
+    let level = texture.level(side);
+    let glass = Glass::new(look);
+    let size = side as f32;
+    for (j, row) in art
+        .data_mut()
+        .chunks_exact_mut(4 * side as usize)
+        .enumerate()
+    {
+        let y = j as f32 + 0.5;
+        let v = y / size;
+        for (i, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = i as f32 + 0.5;
+            let edge = Edge::at(x, y, size, look);
+            if edge.coverage == 0. {
+                continue;
+            }
+            let u = x / size;
+            let sample = level.sample(u, v);
+            let (rgb, alpha) = if let Some(glass) = &glass {
+                let top = level.sample(u, v - 1. / size).alpha;
+                let bottom = level.sample(u, v + 1. / size).alpha;
+                let glint = (sample.alpha - top.min(bottom)).max(0.) * 0.22;
+                glass.pixel(sample.mono + glint, v, edge.light)
+            } else {
+                let c = if look == Look::Dark {
+                    sample.dark
+                } else {
+                    sample.color
+                };
+                (mix(c, [255.; 3], edge.light.min(1.)), 1.)
+            };
+            let a = (255. * alpha * edge.coverage + 0.5) as u8;
+            pixel[3] = a;
+            for k in 0..3 {
+                pixel[k] = ((rgb[k] * edge.coverage + 0.5) as u8).min(a);
+            }
+        }
+    }
+}
