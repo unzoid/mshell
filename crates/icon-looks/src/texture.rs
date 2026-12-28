@@ -1,7 +1,4 @@
-use crate::{
-    source::Source,
-    split::{Layers, Sample},
-};
+use crate::{source::Source, split::Layers};
 use tiny_skia::Pixmap;
 
 type Texel = [u8; 8];
@@ -48,7 +45,7 @@ impl Texture {
         let src = Source::crop(image)?;
         let side = src.w.max(src.h).clamp(64, 256).next_power_of_two();
         let layers = Layers::new(src);
-        let mut pixels = Vec::with_capacity(side * side * 4 / 3);
+        let mut pixels = Vec::with_capacity(side * side);
         for y in 0..side {
             let row = layers.row((y as f32 + 0.5) / side as f32);
             for x in 0..side {
@@ -72,69 +69,44 @@ impl Texture {
             shadow(&mut pixels, side);
         }
 
-        // Box filter once at load time. At small sizes a single bilinear
-        // lookup in the original loses thin strokes as the Dock zooms.
-        let mut n = side;
-        while n > 32 {
-            let offset = pixels.len() - n * n;
-            for y in (0..n).step_by(2) {
-                for x in (0..n).step_by(2) {
-                    let i = offset + y * n + x;
-                    let average = std::array::from_fn(|c| {
-                        let sum = pixels[i][c] as u16
-                            + pixels[i + 1][c] as u16
-                            + pixels[i + n][c] as u16
-                            + pixels[i + n + 1][c] as u16;
-                        ((sum + 2) / 4) as u8
-                    });
-                    pixels.push(average);
-                }
-            }
-            n /= 2;
-        }
         Some(Self { side, pixels })
     }
 
-    pub fn level(&self, side: u32) -> Level<'_> {
-        let mut n = self.side;
-        let mut pixels = &self.pixels[..];
-        while n > 32 && n as f32 > side as f32 * 1.6 {
-            pixels = &pixels[n * n..];
-            n /= 2;
-        }
-        Level { n, pixels }
-    }
-}
+    /// Average the exact area covered by a destination pixel. For enlargement
+    /// use a one-texel footprint, which gives ordinary bilinear interpolation.
+    pub fn resized(&self, side: usize) -> Vec<[f32; 8]> {
+        let scale = self.side as f32 / side as f32;
+        let width = scale.max(1.);
+        let spans: Vec<_> = (0..side)
+            .map(|p| {
+                let left =
+                    ((p as f32 + 0.5) * scale - 0.5 * width).clamp(0., self.side as f32 - width);
+                let right = left + width;
+                (left as usize..(right.ceil() as usize).min(self.side))
+                    .map(|i| {
+                        let overlap = right.min((i + 1) as f32) - left.max(i as f32);
+                        (i, overlap / width)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
 
-pub(crate) struct Level<'a> {
-    n: usize,
-    pixels: &'a [Texel],
-}
-
-impl Level<'_> {
-    pub fn sample(&self, x: f32, y: f32) -> Sample {
-        let n = self.n;
-        let coord = |p: f32| {
-            let f = (p * n as f32 - 0.5).clamp(0., (n - 1) as f32);
-            let i = (f as usize).min(n - 2);
-            (i, f - i as f32)
-        };
-        let (u, fx) = coord(x);
-        let (v, fy) = coord(y);
-        let i = u + v * n;
-        let read = |c: usize| {
-            let lerp = |j: usize| {
-                let a = self.pixels[j][c] as f32;
-                a + (self.pixels[j + 1][c] as f32 - a) * fx
-            };
-            let a = lerp(i);
-            a + (lerp(i + n) - a) * fy
-        };
-        Sample {
-            color: [read(0), read(1), read(2)],
-            dark: [read(3), read(4), read(5)],
-            mono: read(6) / 255.,
-            alpha: read(7) / 255.,
+        let mut out = Vec::with_capacity(side * side);
+        for rows in &spans {
+            for cols in &spans {
+                let mut sample = [0.; 8];
+                for &(y, wy) in rows {
+                    for &(x, wx) in cols {
+                        let pixel = self.pixels[y * self.side + x];
+                        let weight = wy * wx;
+                        for c in 0..8 {
+                            sample[c] += pixel[c] as f32 * weight;
+                        }
+                    }
+                }
+                out.push(sample);
+            }
         }
+        out
     }
 }

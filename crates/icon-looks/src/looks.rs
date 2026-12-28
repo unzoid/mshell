@@ -58,7 +58,8 @@ impl Glass {
 
 pub fn paint(texture: &Texture, look: Look, art: &mut Pixmap) {
     let side = art.width();
-    let level = texture.level(side);
+    let n = side as usize;
+    let samples = texture.resized(n);
     let glass = Glass::new(look);
     let size = side as f32;
     for (j, row) in art
@@ -74,20 +75,20 @@ pub fn paint(texture: &Texture, look: Look, art: &mut Pixmap) {
             if edge.coverage == 0. {
                 continue;
             }
-            let u = x / size;
-            let sample = level.sample(u, v);
+            let [r, g, b, dr, dg, db, mono, alpha] = samples[j * n + i];
+            let top = samples[j.saturating_sub(1) * n + i][7];
+            let bottom = samples[(j + 1).min(n - 1) * n + i][7];
+            let glint = (alpha - top.min(bottom)).max(0.) / 255.;
             let (rgb, alpha) = if let Some(glass) = &glass {
-                let top = level.sample(u, v - 1. / size).alpha;
-                let bottom = level.sample(u, v + 1. / size).alpha;
-                let glint = (sample.alpha - top.min(bottom)).max(0.) * 0.30;
-                glass.pixel(sample.mono + glint, v, edge.light)
+                glass.pixel(mono / 255. + glint * 0.28, v, edge.light)
             } else {
                 let c = if look == Look::Dark {
-                    sample.dark
+                    [dr, dg, db]
                 } else {
-                    sample.color
+                    [r, g, b]
                 };
-                (mix(c, [255.; 3], edge.light.min(1.)), 1.)
+                let lit = (edge.light + 0.14 * glint).min(1.);
+                (mix(c, [255.; 3], lit), 1.)
             };
             let a = (255. * alpha * edge.coverage + 0.5) as u8;
             pixel[3] = a;
