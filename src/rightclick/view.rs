@@ -172,7 +172,10 @@ fn background(folder: &IShellFolder, owner: HWND) -> Result<IContextMenu> {
 }
 
 pub(super) fn live(click: Click) -> Result<Source> {
-    let item = on_item(click)?;
+    of(click, on_item(click)?)
+}
+
+fn of(click: Click, item: Option<IUIAutomationSelectionItemPattern>) -> Result<Source> {
     let hit = item.is_some();
     let bare = click.view == click.target;
     let shell = find(click)?;
@@ -421,6 +424,66 @@ mod tests {
                     println!("  {label} enabled {enabled} checked {checked}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Asks for every submenu of the desktop, as the pointer would. Chooses nothing.
+    #[test]
+    #[ignore = "requires the desktop of Explorer"]
+    fn every_submenu_of_the_desktop_opens() -> Result<()> {
+        use super::super::{Item, shell::Native};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetShellWindow};
+        unsafe {
+            windows::Win32::System::Ole::OleInitialize(None)?;
+            let top = GetShellWindow();
+            let view = FindWindowExW(Some(top), None, windows::core::w!("SHELLDLL_DefView"), None)?;
+            let click = Click {
+                front: 0,
+                root: top.0 as isize,
+                view: view.0 as isize,
+                target: view.0 as isize,
+                pid: 0,
+                desktop: true,
+                x: 0,
+                y: 0,
+            };
+            let (mut native, menu) = Native::query(of(click, None)?)?;
+            let mut failed = 0;
+            for own in menu.items {
+                let Item::Row {
+                    id,
+                    label,
+                    verb,
+                    submenu: Some(_),
+                    ..
+                } = own
+                else {
+                    continue;
+                };
+                match native.open(id) {
+                    Ok(menu) => {
+                        println!("{label} ({verb})");
+                        for own in menu.items {
+                            if let Item::Row {
+                                label,
+                                verb,
+                                enabled,
+                                checked,
+                                ..
+                            } = own
+                            {
+                                println!("  {label} ({verb}) enabled {enabled} checked {checked}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        println!("{label} ({verb}) FAILED: {err:?}");
+                    }
+                }
+            }
+            ensure!(failed == 0, "{failed} failed");
         }
         Ok(())
     }

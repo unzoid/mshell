@@ -212,9 +212,13 @@ fn columns(view: &IFolderView2, kind: &str, menu: &mut Menu, actions: &mut [Acti
         }
         let sort = kind == "arrange";
         let (current, up) = if sort {
-            let mut first = [SORTCOLUMN::default()];
-            view.GetSortColumns(&mut first)?;
-            (first[0].propkey, first[0].direction == SORT_ASCENDING)
+            // It wants room for exactly as many as there are, and the desktop may have none.
+            let mut all = vec![SORTCOLUMN::default(); view.GetSortColumnCount()?.max(0) as usize];
+            if !all.is_empty() {
+                view.GetSortColumns(&mut all)?;
+            }
+            let first = all.first().copied().unwrap_or_default();
+            (first.propkey, first.direction == SORT_ASCENDING)
         } else {
             let mut key = PROPERTYKEY::default();
             let mut up = windows::core::BOOL::default();

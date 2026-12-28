@@ -253,7 +253,13 @@ fn serve() -> Result<Option<i32>> {
         loop {
             match next(&recv) {
                 Some(Request::Open(id)) => {
-                    let own = native.open(id).map_or(Reply::Unavailable, Reply::Menu);
+                    let own = native.open(id).map_or_else(
+                        |err| {
+                            note(&format!("a submenu stays empty: {err}"));
+                            Reply::Unavailable
+                        },
+                        Reply::Menu,
+                    );
                     write(&mut output, &(click, own))?;
                 }
                 Some(Request::Choose(id)) => {
@@ -411,6 +417,8 @@ fn summary(menu: &Menu) -> String {
 const ROOT: Duration = Duration::from_millis(2500);
 const PRESENT: Duration = Duration::from_millis(1500);
 const BRANCH: Duration = Duration::from_millis(750);
+/// Until the helper says that it can do what was chosen. It may still be busy with a submenu.
+const CHOICE: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
@@ -709,7 +717,7 @@ pub(super) fn serve_click(
     match end {
         Ok(End::Close) => {}
         Ok(End::Native) => {
-            note("asked for, or a command or submenu failed");
+            note("asked for, or a command failed");
             hook::native(press.click);
         }
         Ok(End::Replay) | Err(_) => {
@@ -783,10 +791,7 @@ fn drive(
                 limit = Instant::now() + IDLE;
                 continue;
             }
-            return Ok(expired(
-                visible,
-                !invoked && (pending.is_some() || choosing),
-            ));
+            return Ok(expired(visible, !invoked && choosing));
         }
         let pause = Duration::from_millis(if ready.is_some() { 3 } else { 25 });
         let signal = match helper.recv.recv_timeout(pause) {
@@ -800,6 +805,13 @@ fn drive(
         };
         match signal {
             // The menu of Windows would come after the command.
+            // One row without its submenu is no reason to take the whole menu away.
+            Signal::Failed if visible && let Some(id) = pending.take() => {
+                if !choosing {
+                    let menu = Menu { items: Vec::new() };
+                    notify(Event::Opened { token, id, menu });
+                }
+            }
             Signal::Failed | Signal::Native if invoked => return Ok(End::Close),
             Signal::Failed | Signal::Native => return Ok(expired(visible, true)),
             Signal::Done if invoked => return Ok(End::Close),
@@ -812,6 +824,7 @@ fn drive(
                 invoked = true;
                 limit = Instant::now() + BRANCH;
             }
+            Signal::Ready(_) if choosing => pending = None,
             _ if choosing => continue,
             Signal::Ready(menu) if !offered => ready = Some(menu),
             Signal::Shown if !visible => {
@@ -833,7 +846,7 @@ fn drive(
                 }
                 write(&mut helper.input, &Request::Choose(id))?;
                 choosing = true;
-                limit = Instant::now() + BRANCH;
+                limit = Instant::now() + CHOICE;
                 next = None;
             }
             Signal::Dismiss => return Ok(End::Close),
@@ -844,7 +857,7 @@ fn drive(
         {
             write(&mut helper.input, &Request::Open(id))?;
             pending = Some(id);
-            limit = Instant::now() + BRANCH;
+            limit = Instant::now() + IDLE;
         }
     }
 }
