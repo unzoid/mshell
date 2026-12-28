@@ -1547,6 +1547,7 @@ dependencies = [
  "gpui_platform",
  "icon-looks",
  "resvg",
+ "serde",
  "serde_json",
  "tempfile",
  "tiny-skia",

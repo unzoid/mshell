@@ -22,6 +22,7 @@ mod stage;
 mod switches;
 mod system;
 mod taskbar;
+mod widgets;
 
 fn main() -> anyhow::Result<()> {
     let mut mode = "";
