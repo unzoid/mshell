@@ -133,10 +133,14 @@ pub fn force_quit(app: &AppKey, all: &[Running]) {
         unseen.retain(|hwnd| own.iter().all(|own| own.hwnd != *hwnd));
         let own: Vec<_> = own
             .into_iter()
-            .map(|own| Own {
-                hwnd: own.hwnd,
-                pid: owner_pid(own.hwnd),
-                known: own.known,
+            .map(|own| {
+                // It may have got its id after the Dock asked for it.
+                let now = window_id(own.hwnd);
+                Own {
+                    hwnd: own.hwnd,
+                    pid: owner_pid(own.hwnd),
+                    known: own.known && (now.is_none() || is_same_app(&id, &now)),
+                }
             })
             .collect();
         let mut others: Vec<_> = others.iter().map(|own| owner_pid(own.hwnd)).collect();

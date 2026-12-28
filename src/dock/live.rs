@@ -134,6 +134,19 @@ fn kept(folder: &Path) -> serde_json::Value {
 /// Another app, which ends with the test.
 struct Other(std::process::Child);
 
+impl Other {
+    fn start(shares: bool) -> Self {
+        let own = Command::new(std::env::current_exe().unwrap())
+            .args(["dock::live::two_windows", "--exact", "--ignored"])
+            .env(SHARES, if shares { "1" } else { "0" })
+            .spawn();
+        Self(own.unwrap())
+    }
+}
+
+/// Whether its process also has a window of another app.
+const SHARES: &str = "GLASS_TEST_SHARES";
+
 impl Drop for Other {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -146,10 +159,7 @@ fn drive(older: Turn) {
     let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
     wait("the Dock is shown", |dock| dock.shown);
     assert!(with(|dock| dock.taskbar.is_none()), "no taskbar is touched");
-    let windows = Command::new(std::env::current_exe().unwrap())
-        .args(["dock::live::two_windows", "--exact", "--ignored"])
-        .spawn();
-    let mut windows = Other(windows.unwrap());
+    let mut windows = Other::start(true);
     let ours = |dock: &Dock| {
         let mut all = dock.items.iter();
         let own = all.find(|own| own.windows().iter().any(|own| own.title == "One"));
@@ -371,9 +381,19 @@ fn drive(older: Turn) {
     thread::sleep(Duration::from_millis(300));
     assert!(windows.0.try_wait().unwrap().is_none(), "it was ended");
 
-    // Everything of Windows comes back in the end.
     drop(windows);
     wait("they are out of the Dock", |dock| dock.shelf.0.is_empty());
+
+    // The same when one of them turns out to be of another app after the Dock asked it.
+    let mut windows = Other::start(false);
+    let item = until("they are in the Dock again", || with(|dock| ours(dock)));
+    let last = item.windows().iter().find(|own| own.title == "Two");
+    let last = last.unwrap().hwnd;
+    unsafe { SendMessageW(HWND(last as *mut _), WM_APP, None, None) };
+    with(|dock| apps::force_quit(&item.app.key, &dock.snapshot.running));
+    until("the other is closed", || (!is_there(last)).then_some(()));
+    thread::sleep(Duration::from_millis(300));
+    assert!(windows.0.try_wait().unwrap().is_none(), "it was ended");
     println!("drove it all");
 }
 
@@ -381,7 +401,17 @@ fn drive(older: Turn) {
 #[ignore = "for the test below"]
 fn two_windows() {
     unsafe extern "system" fn act(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_APP {
+            is_of_another_app(hwnd);
+        }
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+    fn is_of_another_app(hwnd: HWND) {
+        unsafe {
+            let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).unwrap();
+            let id = PROPVARIANT::from("GlassShell.Another");
+            store.SetValue(&apps::PKEY_APP_USER_MODEL_ID, &id).unwrap();
+        }
     }
     unsafe {
         let instance = GetModuleHandleW(None).unwrap().into();
@@ -395,7 +425,9 @@ fn two_windows() {
         assert_ne!(RegisterClassW(&class), 0);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let another = w!("Another app");
-        for (title, x) in [(w!("One"), 100), (w!("Two"), 700), (another, 900)] {
+        let all = [(w!("One"), 100), (w!("Two"), 700), (another, 900)];
+        let shares = std::env::var(SHARES).is_ok_and(|own| own == "1");
+        for (title, x) in all.into_iter().take(if shares { 3 } else { 2 }) {
             let style = WS_OVERLAPPEDWINDOW;
             let (kind, own) = (class.lpszClassName, Some(instance));
             let none = WINDOW_EX_STYLE(0);
@@ -408,9 +440,7 @@ fn two_windows() {
                 let hides = BOOL::from(true);
                 let size = size_of::<BOOL>() as u32;
                 DwmSetWindowAttribute(own, DWMWA_CLOAK, (&raw const hides).cast(), size).unwrap();
-                let store: IPropertyStore = SHGetPropertyStoreForWindow(own).unwrap();
-                let id = PROPVARIANT::from("GlassShell.Another");
-                store.SetValue(&apps::PKEY_APP_USER_MODEL_ID, &id).unwrap();
+                is_of_another_app(own);
             }
             let _ = ShowWindow(own, SW_SHOWNOACTIVATE);
         }
@@ -424,10 +454,7 @@ fn two_windows() {
 /// For somebody who looks: a name, a menu, a window that goes into the Dock, and the other looks.
 fn pose() {
     wait("the Dock is shown", |dock| dock.shown);
-    let windows = Command::new(std::env::current_exe().unwrap())
-        .args(["dock::live::two_windows", "--exact", "--ignored"])
-        .spawn();
-    let _windows = Other(windows.unwrap());
+    let _windows = Other::start(false);
     let one = until("its app is in the Dock", || {
         with(|dock| {
             let mut all = dock.items.iter().flat_map(Item::windows);
