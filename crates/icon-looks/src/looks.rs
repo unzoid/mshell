@@ -10,7 +10,15 @@ struct Glass {
     ground: Rgb,
     opacity: f32,
     ink: Rgb,
-    tinted_dark: bool,
+    kind: Kind,
+}
+
+#[derive(PartialEq)]
+enum Kind {
+    /// What is on it is glass that glows, and takes on the colour of what is behind it.
+    Clear,
+    Tinted,
+    Light,
 }
 
 impl Glass {
@@ -38,21 +46,31 @@ impl Glass {
             ground,
             opacity,
             ink,
-            tinted_dark: matches!(look, Look::Tinted(Shade::Dark, _)),
+            kind: match look {
+                Look::Clear(Shade::Dark) => Kind::Clear,
+                Look::Tinted(Shade::Dark, _) => Kind::Tinted,
+                _ => Kind::Light,
+            },
         })
     }
 
     fn pixel(&self, mono: f32, y: f32, rim: f32) -> (Rgb, f32) {
-        let strength = if self.tinted_dark {
-            let plate = 0.15 * (1. - y);
-            (mono * (1.06 - 0.60 * y * y) + plate * (1. - mono) + 0.70 * rim).min(1.12)
-        } else {
-            (mono * (0.8506 * 1.087 - 0.46 * y * y) + 0.18 * rim).min(1.)
+        let strength = match self.kind {
+            Kind::Clear => (mono * (0.69 - 0.17 * y * y) + 0.18 * rim).min(1.),
+            Kind::Tinted => {
+                let plate = 0.15 * (1. - y);
+                (mono * (1. - 0.20 * y * y) + plate * (1. - mono) + 0.70 * rim).min(1.12)
+            }
+            Kind::Light => (mono * (0.8506 * 1.087 - 0.46 * y * y) + 0.18 * rim).min(1.),
         };
         // White at alpha v over b gives v + b(1-v), exactly Screen.
         // For a colour, use the brightest channel to keep RGB premultiplied.
         let ink = self.ink.map(|c| (c * strength).min(255.));
         let a = high(ink) / 255.;
+        if self.kind == Kind::Clear {
+            // More light than it covers, which adds it to what is behind.
+            return (ink, self.opacity * (1. - mono.min(1.)));
+        }
         let behind = self.opacity * (1. - a);
         (
             std::array::from_fn(|i| ink[i] + self.ground[i] * behind),
@@ -96,9 +114,14 @@ pub fn paint(texture: &Texture, look: Look, art: &mut Pixmap) {
                 (mix(c, [255.; 3], lit), 1.)
             };
             let a = (255. * alpha * edge.coverage + 0.5) as u8;
+            let most = if look == Look::Clear(Shade::Dark) {
+                255
+            } else {
+                a
+            };
             pixel[3] = a;
             for k in 0..3 {
-                pixel[k] = ((rgb[k] * edge.coverage + 0.5) as u8).min(a);
+                pixel[k] = ((rgb[k] * edge.coverage + 0.5) as u8).min(most);
             }
         }
     }

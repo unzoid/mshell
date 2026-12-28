@@ -24,9 +24,9 @@ const LABEL_TEXT: f64 = 13.57;
 /// Between the tip of a tail and what it points to.
 pub const TIP: f64 = 3.;
 const LABEL_TAIL: Tail = Tail {
-    high: 6.5,
-    tip: 1.8,
-    soft: 6.,
+    high: 6.,
+    tip: 2.6,
+    soft: 14.,
 };
 
 /// The same picture twice: as large as it is at rest, and for when it is magnified. The first is
@@ -87,6 +87,12 @@ pub enum Kind {
         badge: Option<Rc<Art>>,
         flies: bool,
     },
+}
+
+impl Kind {
+    fn is_squared(&self) -> bool {
+        matches!(self, Self::App { squared: true })
+    }
 }
 
 #[derive(Clone)]
@@ -447,8 +453,11 @@ impl DockView {
             && let Some(own) = self.tiles.iter().find(|own| own.face.key == *hot)
             && label.shown.as_ref() != Some(&(hot.clone(), own.face.name.clone()))
         {
-            let style = TextStyle::new(LABEL_TEXT, 18.);
-            let font = gpui::font("Glass Menu");
+            let style = TextStyle {
+                tracking: 0.0215,
+                ..TextStyle::new(LABEL_TEXT, 18.)
+            };
+            let font = gpui::font("Glass Text");
             let text = Paragraph::with_font(&own.face.name, font, style, 600., 1, window);
             label.wide = text.width();
             // The capitals are in the middle, which is what a Mac does.
@@ -592,24 +601,25 @@ impl Tile {
                     data: picture.clone(),
                     tint: None,
                 });
-                layers.shade.set_contents(Contents::Image {
-                    data: picture.clone(),
-                    tint: Some(Color::BLACK),
-                });
+                // A sign of clear glass covers nothing, so a square is shaded as a whole.
+                if self.face.kind.is_squared() {
+                    layers.shade.set_background(Color::BLACK);
+                    layers.shade.set_corner_curve(CornerCurve::Continuous);
+                } else {
+                    layers.shade.set_contents(Contents::Image {
+                        data: picture.clone(),
+                        tint: Some(Color::BLACK),
+                    });
+                }
             }
             layers.art.set_frame(place);
             layers.shade.set_frame(place);
         }
-        if let Kind::App { squared: true } = self.face.kind {
+        if self.face.kind.is_squared() {
             layers.art.set_corner_radius(side * ROUND);
+            layers.shade.set_corner_radius(side * ROUND);
             layers.art.set_corner_curve(CornerCurve::Continuous);
-            layers.art.set_shadow(Shadow {
-                color: Color::BLACK,
-                opacity: 0.2,
-                radius: 2. * at.scale,
-                offset: point(0., at.scale),
-                placement: ShadowPlacement::Around,
-            });
+            layers.art.set_shadow(shadow(at.scale));
         }
         let mut window = None;
         if let Kind::Window { size, badge, flies } = &self.face.kind {
@@ -625,7 +635,7 @@ impl Tile {
                 .art
                 .set_compositing_mode(CompositingMode::DestinationOut);
             // It has the lower right corner of the square that the window was fitted into.
-            let small = metrics.part(19.5) * part;
+            let small = metrics.part(20.) * part;
             let corner = metrics.part(29.) * part;
             layers.badge.set_frame(rect(
                 x + corner - small,
@@ -633,6 +643,9 @@ impl Tile {
                 small,
                 small,
             ));
+            layers.badge.set_corner_radius(small * ROUND);
+            layers.badge.set_corner_curve(CornerCurve::Continuous);
+            layers.badge.set_shadow(shadow(at.scale));
             if let Some(badge) = badge {
                 layers.badge.set_contents(Contents::Image {
                     data: badge.small.clone(),
@@ -660,6 +673,17 @@ impl Tile {
             .dot
             .set_frame(rect(x - dot / 2., y - dot / 2., dot, dot));
         window
+    }
+}
+
+/// Under an icon.
+fn shadow(scale: f64) -> Shadow {
+    Shadow {
+        color: Color::BLACK,
+        opacity: 0.2,
+        radius: 2. * scale,
+        offset: point(0., scale),
+        placement: ShadowPlacement::Around,
     }
 }
 

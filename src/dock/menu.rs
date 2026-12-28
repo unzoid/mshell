@@ -21,14 +21,14 @@ use uiui_render::geometry::{Rect, Size, rect, size as points};
 const ROW: f32 = 24.;
 const LINE: f32 = 11.;
 /// The letters of the font are higher than those of a Mac, so 13 points there are this here.
-const TEXT: f32 = 12.6;
+const TEXT: f32 = 12.8;
 const FONT: &str = "Glass Menu";
 /// Between the edge and what is lit, and between that and its text.
 const INSET: f32 = 5.;
 const INDENT: f32 = 11.;
 const CHECK: f32 = 15.;
 /// What a row needs for the arrow to the menu beside it.
-const ARROW: f32 = 33.;
+const ARROW: f32 = 32.;
 const ROUND: f32 = 11.5;
 /// Where the tail is, from the left edge.
 pub const LEAD: f32 = 27.;
@@ -384,7 +384,7 @@ impl MenuView {
                 )
                 .child(div().flex_1())
                 .when(item.submenu.is_some(), |own| {
-                    own.child(sign(Symbol::CHEVRON, 13.))
+                    own.child(sign(Symbol::CHEVRON, 12.3).mr(px(1.)))
                 }),
         )
     }

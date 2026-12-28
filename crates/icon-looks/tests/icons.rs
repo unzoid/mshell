@@ -60,14 +60,10 @@ fn odd_and_even_sizes_are_premultiplied_and_reach_every_side() {
                 assert!(d.art.pixel(x, side / 2).unwrap().alpha() > 100);
                 assert!(d.art.pixel(side / 2, x).unwrap().alpha() > 100);
             }
-            assert!(
-                d.art
-                    .data()
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|&[r, g, b, a]| r.max(g).max(b) <= a)
-            );
+            let mut pixels = d.art.data().as_chunks::<4>().0.iter();
+            let covers = pixels.all(|&[r, g, b, a]| r.max(g).max(b) <= a);
+            // Dark Clear adds light to what is behind it.
+            assert_eq!(covers, look != Look::Clear(Shade::Dark));
         }
     }
 }
@@ -131,7 +127,8 @@ fn disc_fills_the_corner_and_the_eyes_show_glass() {
         let sign = p.pixel(52, 52).unwrap();
         assert!((120..=165).contains(&eye.alpha()));
         assert!(sign.blue() > eye.blue() + 140);
-        assert!(sign.alpha() > eye.alpha());
+        // A clear sign takes on the colour of what is behind it, and a tinted one covers it.
+        assert_eq!(sign.alpha() > eye.alpha(), look != LOOKS[2]);
     }
 }
 

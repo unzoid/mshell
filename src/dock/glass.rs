@@ -15,7 +15,7 @@ pub struct Platter {
 impl Platter {
     pub fn new(scale: f64) -> Self {
         let group = GlassGroup::new(scale);
-        light(&group, 0.25);
+        light(&group, 0.22);
         Self { group }
     }
 
@@ -115,7 +115,7 @@ impl Bubble {
     /// Glass of a menu, which has a dark line around it.
     pub fn outlined(scale: f64) -> Self {
         let own = Self::new(scale);
-        light(&own.group, 0.2);
+        light(&own.group, 0.26);
         let outline = Outline::new();
         own.layer.add_sublayer(&outline.0);
         Self {
@@ -183,7 +183,7 @@ impl Outline {
             angle: 0.,
             // The same all around.
             spread: std::f64::consts::PI,
-            amount: 0.85,
+            amount: 0.75,
             curvature: 0.,
             diffuse_height_scale: 1.,
             diffuse_amount_scale: 0.,

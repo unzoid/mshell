@@ -38,7 +38,8 @@ pub struct Icon {
     texture: Option<Texture>,
 }
 
-/// One look of an icon, premultiplied and as large as its rounded square.
+/// One look of an icon, premultiplied and as large as its rounded square. In the dark Clear look the
+/// colours can be higher than alpha, which adds light to what is behind.
 pub struct Drawn {
     pub art: Pixmap,
     /// The plate is glass: whoever shows this first draws what is behind it, blurred and bent, in the

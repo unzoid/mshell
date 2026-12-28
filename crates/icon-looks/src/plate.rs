@@ -30,14 +30,14 @@ impl Edge {
         let light = match look {
             Look::Default | Look::Dark => {
                 let band = (1. - d / (40. * unit)).max(0.) * vertical;
-                let bias = band / (1. + 10.5 * (1. - band));
-                0.22 * line * (0.25 + 0.75 * vertical) + (if dy < 0. { 0.55 } else { 0.275 }) * bias
+                let bias = band / (1. + 5. * (1. - band));
+                0.18 * line * (0.25 + 0.75 * vertical) + (if dy < 0. { 0.55 } else { 0.42 }) * bias
             }
             _ => {
                 let (hard, soft) = match look {
                     Look::Tinted(Shade::Dark, _) if side >= 256. => (0.6, 0.25),
-                    Look::Tinted(Shade::Dark, _) => (0.7, 0.3),
-                    _ => (1.25, 0.5),
+                    Look::Tinted(Shade::Dark, _) => (0.62, 0.5),
+                    _ => (1.15, 0.72),
                 };
                 let band = (1. - d / (44. * unit)).max(0.)
                     * ((vertical - std::f32::consts::FRAC_1_SQRT_2) / 0.2929).max(0.);

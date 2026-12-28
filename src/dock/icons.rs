@@ -161,9 +161,10 @@ fn trash(full: bool, look: Look, side: u32) -> Pixmap {
         },
         &mut own,
     );
-    if let Look::Tinted(_, tint) = look {
-        for (at, pixel) in own.pixels_mut().iter_mut().enumerate() {
-            let down = (at as u32 / side) as f32 / side as f32;
+    for (at, pixel) in own.pixels_mut().iter_mut().enumerate() {
+        let down = (at as u32 / side) as f32 / side as f32;
+        *pixel = lit(*pixel, light(down, gray));
+        if let Look::Tinted(_, tint) = look {
             // The can is gray at its bottom, and only what is in it is tinted.
             let much = if down < 0.17 {
                 0.5
@@ -174,6 +175,31 @@ fn trash(full: bool, look: Look, side: u32) -> Pixmap {
         }
     }
     own
+}
+
+/// How light the Trash is at each height, as read from screenshots: gray paper is no pure white, and
+/// the can lets more or less light through than it was drawn with.
+fn light(down: f32, gray: bool) -> f32 {
+    let all = if gray {
+        [
+            (0., 0.88),
+            (0.3, 0.9),
+            (0.5, 1.14),
+            (0.72, 1.14),
+            (1., 0.85),
+        ]
+    } else {
+        [(0., 1.), (0.18, 1.), (0.26, 0.89), (0.55, 0.94), (1., 1.)]
+    };
+    let after = all.iter().position(|own| own.0 >= down).unwrap_or(4).max(1);
+    let ((from, a), (to, b)) = (all[after - 1], all[after]);
+    a + (b - a) * (down - from) / (to - from)
+}
+
+fn lit(own: PremultipliedColorU8, much: f32) -> PremultipliedColorU8 {
+    let [r, g, b] = [own.red(), own.green(), own.blue()]
+        .map(|part| ((f32::from(part) * much).round() as u8).min(own.alpha()));
+    PremultipliedColorU8::from_rgba(r, g, b, own.alpha()).unwrap_or(own)
 }
 
 /// Gives a gray `much` of a tint that is as bright. White stays white.

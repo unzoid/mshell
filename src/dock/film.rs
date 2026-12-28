@@ -296,6 +296,9 @@ fn film_dock_looks() {
         film.set(|dock, now| dock.show(sample, now));
         film.pass(50);
         film.keep(name);
+        film.set(|dock, _| dock.press(Some(Key::App("Discord_Phoenix".into()))));
+        film.pass(50);
+        film.keep(&format!("{name}-pressed"));
     }
 }
 
