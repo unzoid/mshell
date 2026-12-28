@@ -1569,7 +1569,7 @@ mod tests {
         let shared = Arc::new(Shared::new(notify));
         let (tx, rx) = mpsc::channel();
         let loop_shared = shared.clone();
-        let timing = quick(60, [15, 25, 35], 20);
+        let timing = quick(300, [15, 25, 35], 20);
         let thread = std::thread::spawn(move || {
             forecast_loop(rx, loop_shared, None, off(None), timing, &*get)
         });

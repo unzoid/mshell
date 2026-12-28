@@ -2,7 +2,7 @@
 //! what is selected there stays as it was, and this window never becomes the active one.
 use super::{Event, Item, Listener, Menu, Session, Submenu};
 use crate::{
-    backdrop::{BackdropEngine, CaptureRect, Reader},
+    backdrop::{BackdropEngine, CaptureRect},
     overlay::{self, FrameSource, Overlay, StageBelow},
     rightclick::context::{ContextMenu, Wants},
 };
@@ -347,20 +347,25 @@ impl Clicks {
         })
     }
 
-    pub fn hear(&self, w: usize, engine: Option<&BackdropEngine>, asks: bool) {
+    /// Whether a button went down, which closes what else is open.
+    pub fn hear(&self, w: usize, engine: Option<&BackdropEngine>, asks: bool) -> bool {
         if w != 0 {
             // Another one may have been opened while it faded.
             if self.token.get() == Some(w as u64) {
                 self.hide();
             }
-            return;
+            return false;
         }
+        let mut pressed = false;
         loop {
             let Some(event) = self.events.lock().unwrap().pop_front() else {
-                return;
+                return pressed;
             };
             match event {
-                Event::Soon { x, y } => self.prepare(POINT { x, y }, engine),
+                Event::Soon { x, y } => {
+                    pressed = true;
+                    self.prepare(POINT { x, y }, engine);
+                }
                 Event::Show {
                     session,
                     x,
@@ -404,7 +409,7 @@ impl Clicks {
 
     fn look(&self, engine: &BackdropEngine, hwnd: HWND, place: CaptureRect) -> Option<u64> {
         engine.hide_also(&[hwnd]);
-        engine.capture_now(Reader::Menu, place, false).ok()
+        engine.capture_menu(place).ok()
     }
 
     fn show(
@@ -434,13 +439,13 @@ impl Clicks {
         }
         let early = early.is_some_and(|(_, _, when, picture)| {
             when.elapsed() < Duration::from_secs(1)
-                && engine.is_some_and(|own| own.feed().latest_gen() == picture)
+                && engine.is_some_and(|own| own.menu_feed().latest_gen() == picture)
         });
         let glass = engine
             .filter(|_| main)
             .filter(|engine| early || self.look(engine, own.hwnd, place).is_some());
         own.below
-            .set_source(glass.map(|engine| engine.feed() as Arc<dyn FrameSource>));
+            .set_source(glass.map(|engine| engine.menu_feed() as Arc<dyn FrameSource>));
         own.below.set_place(place);
         unsafe {
             // Forgets the clicks until now, see `watch`.

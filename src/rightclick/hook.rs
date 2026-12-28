@@ -582,6 +582,8 @@ pub(super) fn current(click: Click, allow_popup: bool) -> bool {
             && IsWindowVisible(target).as_bool()
             // There is none for a moment while it changes.
             && (front.is_invalid()
+                // One of ours was open, and what it leaves in front is no other's doing.
+                || pid(HWND(click.front as _)) == GetCurrentProcessId()
                 || [click.front, click.root].contains(&(front.0 as isize))
                 // The desktop has two such windows.
                 || (click.desktop

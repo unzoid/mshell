@@ -320,7 +320,6 @@ impl crate::overlay::FrameSource for BackdropFeed {
 /// Who has a panel open. One closes while another opens, and then the picture is the other's.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Reader {
-    Menu,
     Bar,
     Dock,
 }
@@ -335,6 +334,8 @@ struct Control {
     sync_req: u64,
     sync_done: u64,
     sync_ok: bool,
+    /// Somebody waits for the picture of a right-click menu.
+    menu: Option<CaptureRect>,
     strip: CaptureRect,
     strip_dirty: bool,
     /// Panels come from below, so what is there is read first.
@@ -347,6 +348,7 @@ struct Control {
 pub struct BackdropEngine {
     feed: Arc<BackdropFeed>,
     strip_feed: Arc<BackdropFeed>,
+    menu_feed: Arc<BackdropFeed>,
     sync: Arc<(Mutex<Control>, Condvar, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -357,6 +359,7 @@ impl BackdropEngine {
     pub fn spawn(wakeup: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         let feed = Arc::new(BackdropFeed::new());
         let strip_feed = Arc::new(BackdropFeed::new());
+        let menu_feed = Arc::new(BackdropFeed::new());
         let sync = Arc::new((
             Mutex::new(Control {
                 active: false,
@@ -367,6 +370,7 @@ impl BackdropEngine {
                 sync_req: 0,
                 sync_done: 0,
                 sync_ok: false,
+                menu: None,
                 strip: CaptureRect::default(),
                 strip_dirty: false,
                 bottom: true,
@@ -378,11 +382,12 @@ impl BackdropEngine {
         let thread_feed = Arc::clone(&feed);
         let thread_sync = Arc::clone(&sync);
         let strip = Arc::clone(&strip_feed);
+        let menu = Arc::clone(&menu_feed);
 
         let thread = thread::Builder::new()
             .name("glass-backdrop".into())
             .spawn(move || {
-                capture_thread([thread_feed, strip], thread_sync, wakeup, init_tx);
+                capture_thread([thread_feed, strip, menu], thread_sync, wakeup, init_tx);
             })?;
 
         init_rx
@@ -394,6 +399,7 @@ impl BackdropEngine {
             sync,
             thread: Some(thread),
             strip_feed,
+            menu_feed,
         })
     }
 
@@ -434,11 +440,29 @@ impl BackdropEngine {
         keep_polling: bool,
     ) -> Result<u64> {
         ensure!(rect.w > 0 && rect.h > 0, "capture rect must be non-empty");
+        self.wait_for(|ctrl| {
+            ctrl.rect = rect;
+            ctrl.reader = reader;
+            ctrl.active = keep_polling;
+        })?;
+        Ok(self.feed.latest_gen())
+    }
+
+    /// All of `rect` for a right-click menu. Panels that are open keep their own picture.
+    pub fn capture_menu(&self, rect: CaptureRect) -> Result<u64> {
+        ensure!(rect.w > 0 && rect.h > 0, "capture rect must be non-empty");
+        self.wait_for(|ctrl| ctrl.menu = Some(rect))?;
+        Ok(self.menu_feed.latest_gen())
+    }
+
+    pub fn menu_feed(&self) -> Arc<BackdropFeed> {
+        self.menu_feed.clone()
+    }
+
+    fn wait_for(&self, ask: impl FnOnce(&mut Control)) -> Result<()> {
         let (lock, wake_cv, done_cv) = &*self.sync;
         let mut ctrl = lock.lock().unwrap();
-        ctrl.rect = rect;
-        ctrl.reader = reader;
-        ctrl.active = keep_polling;
+        ask(&mut ctrl);
         ctrl.sync_req += 1;
         let target_req = ctrl.sync_req;
         wake_cv.notify_one();
@@ -446,7 +470,7 @@ impl BackdropEngine {
             ctrl = done_cv.wait(ctrl).unwrap();
         }
         ensure!(ctrl.sync_ok, "Windows returned no backdrop frame");
-        Ok(self.feed.latest_gen())
+        Ok(())
     }
 
     pub fn strip_feed(&self) -> Arc<BackdropFeed> {
@@ -734,9 +758,25 @@ impl Drop for MagState {
 
 /// How long a closed panel's buffer stays for a fade or morph to take its last frame.
 const PANEL_LINGER: Duration = Duration::from_millis(150);
+/// The menu comes when the button goes up, which can be a while after its picture.
+const MENU_LINGER: Duration = Duration::from_secs(2);
+
+impl BackdropFeed {
+    fn let_go(&self) {
+        let mut front = self.front.lock().unwrap();
+        front.data = Vec::new();
+        (front.w, front.h) = (0, 0);
+    }
+
+    fn publish(&self) {
+        let mut front = self.front.lock().unwrap();
+        front.generation = front.generation.wrapping_add(1).max(1);
+        self.generation.store(front.generation, Ordering::Release);
+    }
+}
 
 fn capture_thread(
-    feeds: [Arc<BackdropFeed>; 2],
+    feeds: [Arc<BackdropFeed>; 3],
     sync: Arc<(Mutex<Control>, Condvar, Condvar)>,
     wakeup: Arc<dyn Fn() + Send + Sync>,
     init_tx: mpsc::SyncSender<Result<()>>,
@@ -758,6 +798,7 @@ fn capture_thread(
     let mut previous_strip = false;
     let mut panel_buffer = false;
     let mut drop_panel_at: Option<Instant> = None;
+    let mut drop_menu_at: Option<Instant> = None;
     let mut pass = Pass::default();
     loop {
         let (is_sync, sync_req, rect, strip, bottom, menu) = {
@@ -767,15 +808,21 @@ fn capture_thread(
                 if ctrl.shutdown {
                     return;
                 }
+                if drop_menu_at.is_some_and(|at| Instant::now() >= at) {
+                    feeds[2].let_go();
+                    drop_menu_at = None;
+                }
                 if drop_panel_at.is_some_and(|at| Instant::now() >= at) {
-                    let mut front = feeds[0].front.lock().unwrap();
-                    front.data = Vec::new();
-                    front.w = 0;
-                    front.h = 0;
+                    feeds[0].let_go();
                     drop_panel_at = None;
                     panel_buffer = false;
                 }
                 let synchronous = ctrl.sync_req > ctrl.sync_done;
+                if synchronous && let Some(rect) = ctrl.menu.take() {
+                    hidden_scratch.clear();
+                    hidden_scratch.extend_from_slice(&ctrl.hidden);
+                    break (true, ctrl.sync_req, rect, false, ctrl.bottom, true);
+                }
                 let strip = !synchronous && !ctrl.active;
                 if synchronous || (strip && ctrl.strip_dirty) || due {
                     hidden_scratch.clear();
@@ -789,10 +836,10 @@ fn capture_thread(
                         if strip { ctrl.strip } else { ctrl.rect },
                         strip,
                         ctrl.bottom,
-                        ctrl.reader == Reader::Menu && synchronous,
+                        false,
                     );
                 }
-                if strip && ctrl.strip.w == 0 && drop_panel_at.is_none() {
+                if strip && ctrl.strip.w == 0 && drop_panel_at.is_none() && drop_menu_at.is_none() {
                     ctrl = wake_cv.wait(ctrl).unwrap();
                 } else {
                     // The parts of one picture follow each other as soon as they can.
@@ -807,6 +854,15 @@ fn capture_thread(
                 }
             }
         };
+        if menu {
+            let ok = read_all(&mut mag, rect, bottom, &hidden_scratch, &feeds[2]);
+            drop_menu_at = Some(Instant::now() + MENU_LINGER);
+            let mut ctrl = lock.lock().unwrap();
+            ctrl.sync_ok = ok;
+            ctrl.sync_done = sync_req;
+            done_cv.notify_all();
+            continue;
+        }
         let feed = &feeds[usize::from(strip)];
         // One feed keeps a buffer at a time; the idle desktop only reads the strip.
         if strip != previous_strip {
@@ -816,19 +872,14 @@ fn capture_thread(
                 }
             } else {
                 drop_panel_at = None;
-                let mut front = feeds[1].front.lock().unwrap();
-                front.data = Vec::new();
-                front.w = 0;
-                front.h = 0;
+                feeds[1].let_go();
             }
             previous_strip = strip;
         }
         let parts = parts(rect, WIDE, bottom);
         pass.go_to(rect, is_sync);
         let mut got = Got::Nothing;
-        // A context menu has no opening animation or polling to fill the rest later.
-        let count = if menu { parts.len() } else { 1 };
-        for part in parts.iter().skip(pass.next).take(count) {
+        if let Some(part) = parts.get(pass.next) {
             let began = Instant::now();
             loop {
                 let sure = pass.stale > 1 || began.elapsed() > PATIENCE;
@@ -839,19 +890,11 @@ fn capture_thread(
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            if menu && got == Got::Nothing {
-                break;
-            }
-            if menu && got == Got::Changed {
-                pass.held = true;
-            }
         }
         panel_buffer |= !strip && matches!(got, Got::Same | Got::Changed);
         let bumped = pass.took(got, parts.len(), is_sync);
         if bumped {
-            let mut front = feed.front.lock().unwrap();
-            front.generation = front.generation.wrapping_add(1).max(1);
-            feed.generation.store(front.generation, Ordering::Release);
+            feed.publish();
         }
 
         if is_sync {
@@ -863,6 +906,29 @@ fn capture_thread(
             wakeup();
         }
     }
+}
+
+/// A context menu has no opening animation or polling to fill the rest later.
+fn read_all(
+    mag: &mut MagState,
+    rect: CaptureRect,
+    bottom: bool,
+    hidden: &[usize],
+    feed: &Arc<BackdropFeed>,
+) -> bool {
+    for part in parts(rect, WIDE, bottom) {
+        let began = Instant::now();
+        loop {
+            let sure = began.elapsed() > PATIENCE;
+            match mag.capture(rect, part, sure, hidden, true, feed) {
+                Got::Nothing => return false,
+                Got::Stale => thread::sleep(Duration::from_millis(1)),
+                Got::Same | Got::Changed => break,
+            }
+        }
+    }
+    feed.publish();
+    true
 }
 
 /// By then Windows has looked at the screen again.
@@ -1242,6 +1308,47 @@ mod tests {
             );
             assert_eq!(row[8..], [9, 9, 9, 255, 9, 9, 9, 255]);
         }
+    }
+
+    #[test]
+    #[ignore = "reads the desktop"]
+    fn a_menu_leaves_the_picture_of_an_open_panel_alone() {
+        let engine = BackdropEngine::spawn(Arc::new(|| {})).unwrap();
+        let place = |feed: &BackdropFeed| {
+            let front = feed.front.lock().unwrap();
+            (front.x, front.y, front.w, front.h, front.data.len())
+        };
+        let panel = CaptureRect {
+            x: 900,
+            y: 40,
+            w: 460,
+            h: 700,
+        };
+        let menu = CaptureRect {
+            x: 100,
+            y: 200,
+            w: 1300,
+            h: 800,
+        };
+        engine.capture_now(Reader::Bar, panel, true).unwrap();
+        for _ in 0..3 {
+            let picture = engine.capture_menu(menu).unwrap();
+            assert_eq!(picture, engine.menu_feed.latest_gen());
+            assert_eq!(
+                place(&engine.menu_feed),
+                (100, 200, 1300, 800, 1300 * 800 * 4)
+            );
+            assert_eq!(place(&engine.feed), (900, 40, 460, 700, 460 * 700 * 4));
+            // The panel goes on reading, and the menu may wait for the button to go up.
+            thread::sleep(Duration::from_millis(400));
+            assert_eq!(place(&engine.menu_feed).4, 1300 * 800 * 4);
+        }
+        let ctrl = engine.sync.0.lock().unwrap();
+        assert!(ctrl.active && ctrl.reader == Reader::Bar && ctrl.rect == panel);
+        drop(ctrl);
+        thread::sleep(MENU_LINGER);
+        assert_eq!(place(&engine.menu_feed).4, 0, "it is let go");
+        assert_eq!(place(&engine.feed).4, 460 * 700 * 4);
     }
 
     #[test]

@@ -645,8 +645,16 @@ impl Shell {
     }
 
     fn hear_click(&self, w: usize) {
-        if let (Some(clicks), Host::Desktop { backdrop }) = (&self.clicks, &self.host) {
-            clicks.hear(w, backdrop.as_deref(), self.spotlight.is_some());
+        if let (Some(clicks), Host::Desktop { backdrop }) = (&self.clicks, &self.host)
+            && clicks.hear(w, backdrop.as_deref(), self.spotlight.is_some())
+        {
+            // The click was held back, so nothing else tells them of it.
+            dock::dismiss();
+            for close in [DISMISS, SPOTLIGHT_HIDE] {
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), close, WPARAM(0), LPARAM(0));
+                }
+            }
         }
     }
 
