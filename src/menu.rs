@@ -15,6 +15,7 @@ pub enum Action {
     // A Windows overlay that only opens through its shortcut, Win and this key.
     Shortcut(u16),
     Show(&'static str),
+    Appearance,
     Widget(Widget),
     Clock,
     Profile,
@@ -30,6 +31,7 @@ use Action::*;
 const LINE: Item = Item("", Separator);
 const QUIT: Item = Item("Quit Glass Shell", Quit);
 const SETTINGS: Item = Item("System Settings…", Open("ms-settings:"));
+const APPEARANCE: Item = Item("Appearance…", Appearance);
 const ABOUT: Item = Item("About This PC", Open("ms-settings:about"));
 const EXPLORER: Item = Item("New Finder Window", Show("shell:MyComputerFolder"));
 const DESKTOP: Item = Item("Desktop", Show("shell:Desktop"));
@@ -101,6 +103,7 @@ impl Menu {
                 LINE,
                 EXPLORER,
                 Item("Finder Settings…", Open("control.exe folders")),
+                APPEARANCE,
                 LINE,
                 QUIT,
             ],
@@ -122,6 +125,7 @@ impl Menu {
                 PROFILE,
                 CLOCK,
                 LINE,
+                APPEARANCE,
                 DISPLAY,
                 Item("Wallpaper…", Open("ms-settings:personalization-background")),
             ],

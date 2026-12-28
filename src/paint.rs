@@ -1,4 +1,4 @@
-use crate::menu::*;
+use crate::{clarity, menu::*};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -9,7 +9,7 @@ use uiui_render::geometry::size;
 mod controls;
 pub(crate) use controls::{drag_strip, hover, live_ink};
 
-const PANEL_BLUR: f64 = 3.;
+const PANEL_BLUR: f64 = 6.;
 
 pub fn material(menu: Menu, scale: f32) -> GlassMaterial {
     if menu == Menu::Control {
@@ -18,11 +18,11 @@ pub fn material(menu: Menu, scale: f32) -> GlassMaterial {
     if menu.is_panel() {
         // The panels are the glass of the modules with more blur, so that
         // their lists stay readable. Fitted to the MacBook's Bluetooth panel.
-        let mut m = clear_material(menu.width().min(menu.height()), scale);
+        let mut m = tinted(menu.width().min(menu.height()), scale);
         m.blur_radius = PANEL_BLUR;
         m.blur_opacity_1 = 1.;
         m.blur_opacity_2 = 1.;
-        return m;
+        return clarity::tuned(m);
     }
     let mut m = GlassMaterial::resolve(
         GlassVariant::Regular,
@@ -32,10 +32,14 @@ pub fn material(menu: Menu, scale: f32) -> GlassMaterial {
     );
     m.shadow_opacity *= 1.35;
     m.shadow_offset = 9.;
-    m
+    clarity::tuned(m)
 }
 
 pub fn clear_material(side: f32, scale: f32) -> GlassMaterial {
+    clarity::tuned(tinted(side, scale))
+}
+
+fn tinted(side: f32, scale: f32) -> GlassMaterial {
     let mut m = GlassMaterial::resolve(
         GlassVariant::Clear,
         size(side.into(), side.into()),
@@ -44,9 +48,9 @@ pub fn clear_material(side: f32, scale: f32) -> GlassMaterial {
     );
     // Fit the dark Control Center tint separately from the lens. Nearby
     // wallpaper and tile samples give a 0.65 luma slope and 1.2 chroma.
-    // Keep Clear's refraction, capture scale and lighting. Its blur is a touch
-    // stronger, so that text behind the controls does not compete with them.
-    m.blur_radius *= 2.;
+    // Keep Clear's refraction, capture scale and lighting.
+    m.blur_radius = 5.;
+    m.face_black = 0.127;
     m.face_white = m.face_black + 0.65;
     m.face_saturation = 1.2;
     m

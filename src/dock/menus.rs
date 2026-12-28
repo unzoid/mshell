@@ -25,6 +25,7 @@ pub enum Act {
     Look(usize),
     Tint(usize),
     Taskbar,
+    Appearance,
 }
 
 /// Rows only carry text, so an act goes through it and back.
@@ -48,6 +49,7 @@ impl Act {
             Self::Look(at) => format!("look:{at}"),
             Self::Tint(at) => format!("tint:{at}"),
             Self::Taskbar => "taskbar".into(),
+            Self::Appearance => "appearance".into(),
         }
     }
 
@@ -72,6 +74,7 @@ impl Act {
             "look" => Self::Look(value as usize),
             "tint" => Self::Tint(value as usize),
             "taskbar" => Self::Taskbar,
+            "appearance" => Self::Appearance,
             _ => return None,
         })
     }
@@ -176,14 +179,17 @@ pub fn of_dock(own: &Settings) -> Menu {
             below("Minimize Using", effects),
         ]))
         .section(MenuSection::new(icons))
-        .section(MenuSection::new([row(
-            Act::Taskbar,
-            if own.replaces {
-                "Show Windows Taskbar"
-            } else {
-                "Hide Windows Taskbar"
-            },
-        )]))
+        .section(MenuSection::new([
+            row(
+                Act::Taskbar,
+                if own.replaces {
+                    "Show Windows Taskbar"
+                } else {
+                    "Hide Windows Taskbar"
+                },
+            ),
+            row(Act::Appearance, "Appearance…"),
+        ]))
 }
 
 #[cfg(test)]
@@ -214,7 +220,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 5 + 4 + 8 + 4);
+        assert_eq!(seen, 6 + 4 + 8 + 4);
         assert_eq!(Act::from_id("show:-12"), Some(Act::Show(-12)));
         assert_eq!(Act::from_id("Options"), None);
     }

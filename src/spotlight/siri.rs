@@ -118,7 +118,7 @@ pub fn dark_obsidian_material(size: (f64, f64), scale: f64) -> GlassMaterial {
         Appearance::Dark,
         scale.max(2.0),
     );
-    GlassMaterial {
+    crate::clarity::tuned(GlassMaterial {
         blur_radius: 12.0,
         fill_blur_radius: 16.0,
         fill_darken_opacity: 0.27,
@@ -140,7 +140,7 @@ pub fn dark_obsidian_material(size: (f64, f64), scale: f64) -> GlassMaterial {
         light_amount: 0.13,
         light_spread: 5.0 * PI / 12.0,
         ..base
-    }
+    })
 }
 
 /// Lighter frosted Liquid Glass material used by Default, Applications, Files, Actions,
@@ -152,7 +152,7 @@ pub fn light_panel_material(size: (f64, f64), scale: f64) -> GlassMaterial {
         Appearance::Dark,
         scale.max(2.0),
     );
-    GlassMaterial {
+    crate::clarity::tuned(GlassMaterial {
         blur_radius: 18.0,
         fill_blur_radius: 21.0,
         fill_darken_opacity: 0.32,
@@ -174,7 +174,7 @@ pub fn light_panel_material(size: (f64, f64), scale: f64) -> GlassMaterial {
         light_amount: 0.18,
         light_spread: FRAC_PI_2,
         ..base
-    }
+    })
 }
 
 #[rustfmt::skip]

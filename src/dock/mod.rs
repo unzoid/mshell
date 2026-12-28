@@ -12,9 +12,9 @@ mod menus;
 mod model;
 mod motion;
 mod screen;
-mod settings;
+pub mod settings;
 mod thumbs;
-mod view;
+pub mod view;
 
 #[cfg(test)]
 mod film;
@@ -26,6 +26,7 @@ use crate::{
     backdrop::{BackdropEngine, CaptureRect, Reader},
     guard::Guard,
     overlay::{self, FrameSource, Overlay},
+    prefs,
     spotlight::win_ops,
     taskbar,
 };
@@ -452,6 +453,7 @@ impl Dock {
                 .inspect_err(|error| eprintln!("The Dock takes no files: {error}"))
                 .ok(),
         };
+        prefs::listen(input);
         own.replace_taskbar();
         own.settle();
         own.make_genie();
@@ -493,6 +495,16 @@ impl Dock {
                 }
             }
             PLACES => self.settle(),
+            prefs::CHANGED => {
+                let all = prefs::get();
+                let own = &mut self.settings;
+                if (own.icons, own.tint) != (all.icons, all.tint) {
+                    (own.icons, own.tint) = (all.icons, all.tint);
+                    own.save();
+                }
+                self.refresh();
+                self.menu.update(|_, _, cx| cx.notify());
+            }
             WM_TIMER => self.timer(w.0),
             WM_HOTKEY | DISMISS => self.dismiss(),
             WM_SETCURSOR => {
@@ -1753,9 +1765,11 @@ impl Dock {
             Act::Look(at) => own.icons = Icons::ALL[at.min(Icons::ALL.len() - 1)].0,
             Act::Tint(at) => own.tint = TINTS[at.min(TINTS.len() - 1)].1,
             Act::Taskbar => own.replaces = !own.replaces,
+            Act::Appearance => return crate::appearance::show(&self.view.app),
             _ => return,
         }
         own.save();
+        prefs::change(|all| (all.icons, all.tint) = (own.icons, own.tint));
         self.make_genie();
         self.replace_taskbar();
         self.settle();
@@ -1787,6 +1801,7 @@ impl Drop for Dock {
                 overlay::own(own, HWND::default());
             }
             let _ = UnregisterHotKey(Some(self.input), 1);
+            prefs::leave(self.input);
             let _ = DestroyWindow(self.input);
         }
         INPUT.set(0);

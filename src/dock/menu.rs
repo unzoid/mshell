@@ -559,12 +559,12 @@ fn mark(symbol: Symbol, side: f32, color: Hsla) -> gpui::Canvas<()> {
 /// and a small menu has the same glass as a large one.
 fn material(of: Size, scale: f64) -> GlassMaterial {
     let size = points(of.width.max(160.), of.height.max(160.));
-    GlassMaterial {
+    crate::clarity::tuned(GlassMaterial {
         shadow_opacity: 0.78,
         shadow_radius: 21.,
         shadow_offset: 10.,
         ..GlassMaterial::resolve(GlassVariant::Regular, size, Appearance::Dark, scale)
-    }
+    })
 }
 
 fn place(own: Bounds<Pixels>) -> Rect {

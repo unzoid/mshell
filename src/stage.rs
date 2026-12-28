@@ -4,6 +4,10 @@
 //! on one shared `ID3D11Device` at display refresh rate (up to 480 Hz) with
 //! zero CPU readbacks and zero per-frame texture allocations.
 
+#[cfg(test)]
+mod film;
+mod halo;
+
 use crate::{
     controls::{Shape, Widget},
     glass, live,
@@ -18,6 +22,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
     WindowOptions, canvas, point, px, size,
 };
+use halo::Halo;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -32,7 +37,7 @@ use uiui::{
 use uiui_render::{
     color::{Color, ColorMatrix, rgba},
     filter::Filter,
-    geometry::{point as upoint, rect, size as usize_},
+    geometry::{Rect, point as upoint, rect, size as usize_},
     layer::{
         Contents, CornerCurve, Highlight, ImageData, Layer, SdfEffect, SdfElementLayer, SdfLayer,
         Shadow, ShadowPlacement,
@@ -119,13 +124,11 @@ fn pixmap_to_image(pixmap: &Pixmap) -> Rc<ImageData> {
     })
 }
 
-/// Pure additive specular boost on top of `GlassGroup`'s built-in vibrant
-/// highlight for Clear panels, matching macOS / `glass.rs`'s ~160–223/255
-/// top/bottom rim peaks without altering the flat interior face, the 1px dark
-/// side stroke, or the crisp 1pt falloff.
+/// The light on the edge of Clear glass, instead of that of the library. Fitted to a picture of
+/// Control Center on the Mac over an even black.
 #[rustfmt::skip]
 fn clear_rim_matrix() -> ColorMatrix {
-    const BIAS: f32 = 0.45;
+    const BIAS: f32 = 0.41;
     ColorMatrix([
         1.0, 0.0, 0.0, 0.0, BIAS,
         0.0, 1.0, 0.0, 0.0, BIAS,
@@ -139,12 +142,19 @@ fn clear_rim_highlight(spread: f64) -> Highlight {
         color: Color::WHITE,
         height: 1.0,
         angle: 0.0,
-        spread,
+        spread: spread * 0.84,
         amount: 0.45,
         curvature: 0.75,
-        diffuse_height_scale: 1.0,
-        diffuse_amount_scale: 0.01,
-        diffuse_spread_scale: 0.65,
+        diffuse_height_scale: 6.6,
+        diffuse_amount_scale: 0.11,
+        diffuse_spread_scale: 0.6,
+    }
+}
+
+/// Whether a group shows the light of the library.
+fn lit(group: &GlassGroup, own: bool) {
+    if let Some(light) = group.layer().sublayers().last() {
+        light.set_opacity(if own { 1.0 } else { 0.0 });
     }
 }
 
@@ -301,6 +311,7 @@ struct MorphState {
     from: f32,
     to: f32,
     tile: Shape,
+    center_offset: (f32, f32),
     panel_offset: (f32, f32),
     glass: [GlassMaterial; 2],
     wide: bool,
@@ -358,6 +369,7 @@ impl MorphState {
                     .collect();
                 group.set_material(*mat);
                 group.set_shapes(glass_shapes.iter().copied());
+                lit(&group, false);
                 other_rim[i].set(*mat, &glass_shapes);
             }
             group
@@ -374,6 +386,7 @@ impl MorphState {
         others_container.add_sublayer(&other_ink_layer);
 
         let morph_glass = GlassGroup::new(fine);
+        lit(&morph_glass, false);
         root.add_sublayer(morph_glass.layer());
         let morph_rim = ClearRim::new();
         root.add_sublayer(morph_rim.layer());
@@ -432,6 +445,7 @@ impl MorphState {
             from: spec.from,
             to: spec.to,
             tile: spec.tile,
+            center_offset: spec.center_offset,
             panel_offset: spec.panel_offset,
             glass,
             wide: spec.wide,
@@ -460,6 +474,18 @@ impl MorphState {
 
     fn done(&self) -> bool {
         self.start.elapsed() >= Duration::from_millis(self.curve.millis().into())
+    }
+
+    /// All of what is shown, from Control Center to the panel.
+    fn around(&self, p: f32, margin: (f64, f64)) -> Rect {
+        let mix = |a: f32, b: f32| f64::from((a + (b - a) * p.clamp(0., 1.)).round());
+        let (from, to) = (self.center_offset, self.panel_offset);
+        rect(
+            margin.0 + mix(from.0, to.0),
+            margin.1 + mix(from.1, to.1),
+            mix(Menu::Control.width(), self.menu.width()),
+            mix(Menu::Control.height(), self.menu.height()),
+        )
     }
 
     fn apply(&mut self, p: f32, margin: (f64, f64)) {
@@ -1024,6 +1050,7 @@ struct GlassView {
     below: Rc<StageBelow>,
     // Root layer tree painted in one `uiui_render::paint` call:
     root: Layer,
+    halo: Halo,
     panel_root: Layer,
     glass: [GlassGroup; 4],
     rims: [ClearRim; 4],
@@ -1050,6 +1077,8 @@ impl GlassView {
     fn new(scale: f32, below: Rc<StageBelow>) -> Self {
         let fine = f64::from(scale);
         let root = Layer::new();
+        let halo = Halo::new();
+        root.add_sublayer(halo.layer());
         let panel_root = Layer::new();
         root.add_sublayer(&panel_root);
 
@@ -1079,6 +1108,7 @@ impl GlassView {
             probing_device: true,
             below,
             root,
+            halo,
             panel_root,
             glass,
             rims,
@@ -1110,6 +1140,8 @@ impl GlassView {
         let pieces = glass::pieces_for(menu, optics, press);
         let is_clear = menu.is_panel();
         let (mx, my) = self.margin;
+        self.halo
+            .set(is_clear.then(|| rect(mx, my, menu.width().into(), menu.height().into())));
         for (i, (group, rim)) in self.glass.iter().zip(self.rims.iter_mut()).enumerate() {
             group.set_display_scale(f64::from(self.scale));
             if let Some((mat, shapes)) = pieces.get(i) {
@@ -1129,6 +1161,7 @@ impl GlassView {
                     .collect();
                 group.set_material(*mat);
                 group.set_shapes(glass_shapes.iter().copied());
+                lit(group, !is_clear);
                 if is_clear {
                     rim.set(*mat, &glass_shapes);
                 } else {
@@ -1209,6 +1242,7 @@ impl GlassView {
             g.set_shapes([]);
             r.clear();
         }
+        self.halo.set(None);
         self.ink_layer.set_contents(Contents::None);
         self.ink_bgra.clear();
         self.ink_bgra.shrink_to_fit();
@@ -1258,6 +1292,7 @@ impl GlassView {
                 morph.frames += 1;
                 let p = morph.progress();
                 morph.apply(p, self.margin);
+                self.halo.set(Some(morph.around(p, self.margin)));
                 needs_next = true;
             }
         }
@@ -1276,6 +1311,7 @@ impl GlassView {
         if let Some(fade) = self.fade {
             let v = fade.value();
             self.panel_root.set_opacity(f64::from(v));
+            self.halo.layer().set_opacity(f64::from(v));
             if fade.done() {
                 self.fade = None;
                 if fade.dismiss_on_done {
@@ -1709,6 +1745,7 @@ impl Stage {
                 view.panel_root.set_hidden(false);
                 if let Some((curve, from, to)) = fade {
                     view.panel_root.set_opacity(f64::from(from));
+                    view.halo.layer().set_opacity(f64::from(from));
                     view.fade = Some(FadeAnim {
                         curve,
                         from,
@@ -1719,6 +1756,7 @@ impl Stage {
                 } else {
                     view.fade = None;
                     view.panel_root.set_opacity(1.0);
+                    view.halo.layer().set_opacity(1.0);
                 }
                 cx.notify();
                 win.refresh();
@@ -1728,6 +1766,24 @@ impl Stage {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
         Ok(())
+    }
+
+    pub fn app(&self) -> &AsyncApp {
+        &self.app
+    }
+
+    /// The glass was made clearer or more solid.
+    pub fn look_again(&self) {
+        let _ = self.app.try_update(|app| {
+            let _ = self.window.update(app, |view, win, cx| {
+                if let Some(menu) = view.menu {
+                    let lit = view.last_lit;
+                    view.apply_panel_glass(menu, lit);
+                    cx.notify();
+                    win.refresh();
+                }
+            });
+        });
     }
 
     /// Update the panel's full foreground ink (e.g. selection or state change).
@@ -2188,6 +2244,7 @@ mod tests {
                     .collect();
                 group.set_material(*mat);
                 group.set_shapes(glass_shapes.iter().copied());
+                lit(&group, false);
                 rim.set(*mat, &glass_shapes);
                 base.add_sublayer(group.layer());
                 base.add_sublayer(rim.layer());

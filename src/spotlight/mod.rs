@@ -263,6 +263,19 @@ impl Spotlight {
         });
     }
 
+    /// Draw once more, with the glass as it was chosen now.
+    pub fn look_again(&self) {
+        if !self.is_open() {
+            return;
+        }
+        let _ = self.app.try_update(|app| {
+            let _ = self.window.update(app, |_, win, cx| {
+                cx.notify();
+                win.refresh();
+            });
+        });
+    }
+
     /// Show and focus Spotlight at `anchor`.
     pub fn show(&self, anchor: SpotlightAnchor) -> Result<()> {
         let was_open = self.open_flag.swap(true, Ordering::AcqRel);

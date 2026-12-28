@@ -1,5 +1,6 @@
 //! The glass of the Dock: its platter, and the bubble that a name or a menu is in.
 use super::geometry::Metrics;
+use crate::clarity;
 use uiui::glass::{Appearance, GlassGroup, GlassMaterial, GlassShape, GlassVariant};
 use uiui_render::{
     color::{Color, ColorMatrix},
@@ -35,7 +36,7 @@ impl Platter {
 /// screenshot, where the Dock lay on a smooth picture.
 fn platter(high: f64, scale: f64) -> GlassMaterial {
     let size = size(high * 4., high);
-    GlassMaterial {
+    clarity::tuned(GlassMaterial {
         blur_radius: 2.2,
         fill_darken_opacity: 0.,
         fill_normal_opacity: 0.,
@@ -45,7 +46,7 @@ fn platter(high: f64, scale: f64) -> GlassMaterial {
         face_max_luminance: 1.,
         bleed_opacity: 0.,
         ..GlassMaterial::resolve(GlassVariant::Regular, size, Appearance::Dark, scale)
-    }
+    })
 }
 
 /// How much light there is along the edge. The library's glass has 0.147.
@@ -228,5 +229,10 @@ fn shapes(group: &GlassGroup) -> Vec<Layer> {
 
 /// The glass of a name.
 pub fn label(place: Rect, scale: f64) -> GlassMaterial {
-    GlassMaterial::resolve(GlassVariant::Regular, place.size, Appearance::Dark, scale)
+    clarity::tuned(GlassMaterial::resolve(
+        GlassVariant::Regular,
+        place.size,
+        Appearance::Dark,
+        scale,
+    ))
 }

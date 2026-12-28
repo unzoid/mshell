@@ -8,7 +8,7 @@ use crate::{
     motion,
     overlay::{FrameSource, StaticBackdrop},
     paint::{self, Fonts},
-    reference,
+    prefs, reference,
     spotlight::{self, Spotlight, SpotlightAnchor, SpotlightConfig, SpotlightShellAction},
     stage::{self, LiveSpec, MorphSpec, Stage, StageConfig},
     system::{self, Command, Worker},
@@ -234,6 +234,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 | SPOTLIGHT_ACTION
                 | SPOTLIGHT_OPEN_INITIAL
                 | SPOTLIGHT_HIDE
+                | prefs::CHANGED
         );
         if handled {
             let mut action_to_run: Option<(HWND, Action)> = None;
@@ -288,6 +289,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                                 rt.shell.set_backdrop_polling(true);
                             }
                         }
+                        prefs::CHANGED => rt.shell.look_again(),
                         REPOSITION => {
                             rt.shell.reposition_overlay()?;
                         }
@@ -573,6 +575,9 @@ impl Shell {
             pointer: 0.,
             worker: (!demo).then(|| Worker::new(hwnd)),
         };
+        if !demo {
+            prefs::listen(hwnd);
+        }
         this.watch_backdrop();
         this.layout_changed(false)?;
         Ok(this)
@@ -626,6 +631,15 @@ impl Shell {
                 }
             }
         }
+    }
+
+    /// Somebody chose another look for the shell.
+    fn look_again(&mut self) {
+        self.stage.look_again();
+        if let Some(spotlight) = &self.spotlight {
+            spotlight.look_again();
+        }
+        crate::appearance::renew(self.stage.app());
     }
 
     fn spotlight_anchor(&self) -> SpotlightAnchor {
@@ -1760,6 +1774,16 @@ fn run_action(hwnd: HWND, action: Action) -> Result<()> {
             ensure!(sent == 4, "Windows blocked the shortcut");
             return Ok(());
         }
+        Action::Appearance => {
+            let app = RUNTIME.with(|slot| {
+                let own = slot.borrow();
+                own.as_ref().map(|own| own.shell.stage.app().clone())
+            });
+            if let Some(app) = app {
+                crate::appearance::show(&app);
+            }
+            return Ok(());
+        }
         Action::Open("control.exe folders") => ("control.exe", "folders"),
         Action::Open(uri) => (uri, ""),
         Action::Show(folder) => ("explorer.exe", folder),
@@ -1838,6 +1862,7 @@ pub fn run(
     open_spotlight: bool,
     with_dock: bool,
 ) -> Result<()> {
+    prefs::load();
     let with_dock = with_dock && !demo;
     let preview = demo && !verify;
     unsafe {
