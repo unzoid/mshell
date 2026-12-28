@@ -433,6 +433,7 @@ pub(super) fn let_go(click: Click) {
 }
 
 pub(super) fn native(click: Click) {
+    let_go(click);
     if !current(click, true) {
         return;
     }

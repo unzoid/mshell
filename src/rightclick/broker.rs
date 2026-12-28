@@ -10,7 +10,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -96,36 +96,40 @@ pub(crate) fn helper() -> Result<()> {
 /// this for as long as they need the process, but Properties doesn't, and its window only comes
 /// later. So the process also stays while it has a window, and some time after that.
 struct Held {
-    own: windows::core::IUnknown,
-    count: Box<i32>,
+    /// How many hold on when nobody else does.
+    ours: i32,
 }
+/// The Shell counts here until the process ends, so it never goes away.
+static HOLDS: AtomicI32 = AtomicI32::new(0);
 impl Held {
+    /// Once in a process.
     fn new() -> Result<Self> {
-        let mut count = Box::new(0);
         let mut own = None;
         unsafe {
-            SHCreateThreadRef(&mut *count, &mut own)?;
+            SHCreateThreadRef(HOLDS.as_ptr(), &mut own)?;
             let own = own.context("no reference")?;
             SHSetInstanceExplorer(&own);
             SHSetThreadRef(&own)?;
-            Ok(Self { own, count })
+            // A thread of the Shell can still ask for it after the command, so it stays set.
+            std::mem::forget(own);
         }
+        Ok(Self {
+            ours: HOLDS.load(Ordering::Acquire),
+        })
     }
 
     fn wait(self) {
-        let Self { own, count } = self;
-        unsafe {
-            SHSetInstanceExplorer(None);
-            let _ = SHSetThreadRef(None);
-            drop(own);
-            let mut last = Instant::now();
-            while last.elapsed() < REST {
-                if (&raw const *count).read_volatile() > 0 || window().is_some() {
-                    last = Instant::now();
-                }
-                MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                pump();
+        let mut last = Instant::now();
+        loop {
+            if HOLDS.load(Ordering::Acquire) > self.ours || window().is_some() {
+                last = Instant::now();
+            } else if last.elapsed() >= REST {
+                return;
             }
+            unsafe {
+                MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+            pump();
         }
     }
 }
@@ -561,7 +565,11 @@ fn drive(
                     Reply::Idle => continue,
                     Reply::Menu(menu) => Signal::Ready(menu),
                     Reply::Confirm => Signal::Confirm,
-                    Reply::Done => Signal::Done,
+                    Reply::Done => {
+                        // The helper may stay for as long as a window of it is open.
+                        let _ = reader.send(Signal::Done);
+                        return;
+                    }
                     Reply::Unavailable => break,
                 };
                 if reader.send(signal).is_err() {

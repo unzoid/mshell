@@ -452,7 +452,8 @@ impl Clicks {
                 }
                 let own = GetAsyncKeyState(i32::from(key.0));
                 self.held.set(own < 0);
-                own & 1 != 0
+                // It only goes up with another click, which Explorer got.
+                own >= 0 || own & 1 != 0
             });
             let own = self.place.get();
             let inside = (own.x..own.x + own.w as i32).contains(&at.x)

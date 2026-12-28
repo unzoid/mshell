@@ -124,7 +124,7 @@ fn bind_looks(
     let shown = match mode {
         FVM_ICON | FVM_THUMBNAIL if size >= 176 => "viewlogicaliconsextralarge",
         FVM_ICON | FVM_THUMBNAIL if size >= 72 => "viewlogicaliconslarge",
-        FVM_ICON | FVM_THUMBNAIL if size > 16 => "viewlogicaliconsmedium",
+        FVM_ICON | FVM_THUMBNAIL if size > 32 => "viewlogicaliconsmedium",
         FVM_ICON | FVM_THUMBNAIL | FVM_SMALLICON => "viewlogicaliconssmall",
         FVM_LIST => "viewlogicallist",
         FVM_DETAILS => "viewlogicaldetails",
@@ -458,6 +458,13 @@ impl Native {
                 return Ok(view.cast::<IShellView>()?.Refresh()?);
             }
             if let Some((mode, size)) = view_mode(&verb) {
+                // The desktop has no list, and its small icons are larger.
+                let desktop = source.view.as_ref().is_some_and(|own| own.desktop);
+                let (mode, size) = if desktop && mode == FVM_SMALLICON {
+                    (FVM_ICON, 32)
+                } else {
+                    (mode, size)
+                };
                 return Ok(view.SetViewModeAndIconSize(mode, size)?);
             }
             let info = CMINVOKECOMMANDINFOEX {
