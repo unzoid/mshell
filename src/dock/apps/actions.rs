@@ -23,7 +23,7 @@ use super::identity::{raise_plan, read_window_id};
 use super::pinned::apps_folder_arg;
 use super::shortcut::read_shortcut;
 use super::win::{Com, is_exe, process_exe, window_class, window_pid};
-use super::{App, AppKey, Launch, Running};
+use super::{App, AppKey, Launch, Running, Window};
 use crate::spotlight::win_ops;
 
 pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
@@ -120,22 +120,29 @@ pub fn quit(running: &Running) {
 /// has windows of another app as well stays, as all web apps of a browser are in one.
 pub fn force_quit(app: &AppKey, all: &[Running]) {
     let (own, others): (Vec<_>, Vec<_>) = all.iter().partition(|running| running.app.key == *app);
-    let windows = |of: Vec<&Running>| -> Vec<isize> {
+    let windows = |of: Vec<&Running>| -> Vec<Window> {
         let windows = of.into_iter().flat_map(|running| &running.windows);
-        windows.map(|w| w.hwnd).collect()
+        windows.cloned().collect()
     };
     let (own, others) = (windows(own), windows(others));
     spawn("dock-force-quit", move || {
         let _com = Com::init();
-        let with_pid = |hwnd| (hwnd, owner_pid(hwnd));
-        let id = own.first().and_then(|own| window_id(*own));
+        let id = own.first().and_then(|own| window_id(own.hwnd));
         // Windows on another virtual desktop aren't in the Dock.
         let mut unseen = app_windows();
-        unseen.retain(|hwnd| !own.contains(hwnd));
-        let own: Vec<_> = own.into_iter().map(with_pid).collect();
-        let mut others: Vec<_> = others.into_iter().map(owner_pid).collect();
-        for (hwnd, pid) in unseen.into_iter().map(with_pid) {
-            let shares = own.iter().any(|own| own.1 == pid);
+        unseen.retain(|hwnd| own.iter().all(|own| own.hwnd != *hwnd));
+        let own: Vec<_> = own
+            .into_iter()
+            .map(|own| Own {
+                hwnd: own.hwnd,
+                pid: owner_pid(own.hwnd),
+                known: own.known,
+            })
+            .collect();
+        let mut others: Vec<_> = others.iter().map(|own| owner_pid(own.hwnd)).collect();
+        for hwnd in unseen {
+            let pid = owner_pid(hwnd);
+            let shares = own.iter().any(|own| own.pid == pid);
             if shares && !is_same_app(&id, &window_id(hwnd)) {
                 others.push(pid);
             }
@@ -180,11 +187,21 @@ fn is_same_app(own: &Option<Option<String>>, other: &Option<Option<String>>) -> 
     own.is_some() && own == other
 }
 
+/// A window of the app that ends.
+struct Own {
+    hwnd: isize,
+    pid: u32,
+    /// As in [`Window`].
+    known: bool,
+}
+
 /// Which processes end, and which windows are only asked to close.
-fn ending(own: &[(isize, u32)], others: &[u32]) -> (Vec<u32>, Vec<isize>) {
+fn ending(own: &[Own], others: &[u32]) -> (Vec<u32>, Vec<isize>) {
     let (mut ends, mut closes) = (Vec::new(), Vec::new());
-    for &(hwnd, pid) in own {
-        if pid == 0 || others.contains(&pid) {
+    for &Own { hwnd, pid, .. } in own {
+        let mut together = own.iter().filter(|own| own.pid == pid);
+        let unsure = together.clone().count() > 1 && !together.all(|own| own.known);
+        if pid == 0 || unsure || others.contains(&pid) {
             closes.push(hwnd);
         } else if !ends.contains(&pid) {
             ends.push(pid);
@@ -432,7 +449,7 @@ fn owner_pid(hwnd: isize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{direct_exe, ending, is_same_app};
+    use super::{Own, direct_exe, ending, is_same_app};
     use crate::dock::apps::{App, AppKey, Launch};
     use std::path::PathBuf;
 
@@ -476,11 +493,28 @@ mod tests {
         );
     }
 
+    fn of((hwnd, pid): (isize, u32)) -> Own {
+        Own {
+            hwnd,
+            pid,
+            known: true,
+        }
+    }
+
     #[test]
     fn a_process_that_another_app_needs_does_not_end() {
         // The third window has no process that is known.
-        let own = [(1, 10), (2, 20), (3, 0), (4, 10)];
+        let own = [(1, 10), (2, 20), (3, 0), (4, 10)].map(of);
         assert_eq!(ending(&own, &[20, 0]), (vec![10], vec![2, 3]));
+    }
+
+    #[test]
+    fn windows_that_hung_from_the_start_may_be_of_two_apps() {
+        let mut own = [(1, 10), (2, 10), (3, 20)].map(of);
+        assert_eq!(ending(&own, &[]), (vec![10, 20], vec![]));
+        own[1].known = false;
+        own[2].known = false;
+        assert_eq!(ending(&own, &[]), (vec![20], vec![1, 2]));
     }
 
     #[test]

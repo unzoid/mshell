@@ -30,6 +30,7 @@ pub(crate) struct FoundWindow {
     pub app: App,
     pub title: String,
     pub minimised: bool,
+    pub known: bool,
 }
 
 /// Keeps the order in which apps were first seen: apps that still run stay where they were, and
@@ -116,6 +117,7 @@ pub(crate) fn group_windows(
                             hwnd: w.hwnd,
                             title: w.title.clone(),
                             minimised: w.minimised,
+                            known: w.known,
                         },
                     )
                 })
@@ -177,7 +179,7 @@ struct ProcEntry {
 
 /// Collects snapshots on one thread and remembers what it learned about processes and windows.
 pub(crate) struct Gatherer {
-    /// The app of each window, resolved once per window.
+    /// The app of each window that could be asked for it.
     windows: HashMap<isize, App>,
     /// What a process is when its windows carry no app id of their own.
     procs: HashMap<u32, ProcEntry>,
@@ -209,12 +211,14 @@ impl Gatherer {
         let z_order: Vec<isize> = open.iter().map(|w| w.hwnd).collect();
         let mut seen = Vec::with_capacity(open.len());
         for win in &open {
-            let app = match self.windows.get(&win.hwnd) {
-                Some(app) => app.clone(),
+            let (app, known) = match self.windows.get(&win.hwnd) {
+                Some(app) => (app.clone(), true),
                 None => {
-                    let app = self.identify(win.hwnd, win.pid, win.exe_path.as_deref());
-                    self.windows.insert(win.hwnd, app.clone());
-                    app
+                    let own = self.identify(win.hwnd, win.pid, win.exe_path.as_deref());
+                    if own.1 {
+                        self.windows.insert(win.hwnd, own.0.clone());
+                    }
+                    own
                 }
             };
             seen.push(FoundWindow {
@@ -222,6 +226,7 @@ impl Gatherer {
                 app,
                 title: win.title.clone(),
                 minimised: win.is_minimized,
+                known,
             });
         }
         self.windows.retain(|hwnd, _| z_order.contains(hwnd));
@@ -256,19 +261,21 @@ impl Gatherer {
         self.build_process_app(0, Some(exe))
     }
 
-    fn identify(&mut self, hwnd: isize, pid: u32, exe: Option<&Path>) -> App {
+    /// The app of a window, and whether the window itself could be asked.
+    fn identify(&mut self, hwnd: isize, pid: u32, exe: Option<&Path>) -> (App, bool) {
         let window = HWND(hwnd as *mut _);
         // 1. The id the window carries itself. Browsers give every installed web app its own.
-        if let Some(id) = window_aumid(window) {
-            return self.app_from_aumid(&id, exe);
+        let id = read_window_id(window);
+        if let Ok(Some(id)) = &id {
+            return (self.app_from_aumid(id, exe), true);
         }
         // 2. A packaged app shown through ApplicationFrameHost: the app is the process inside it.
         let framed = exe.is_some_and(is_frame_host)
             || window_class(window).eq_ignore_ascii_case("ApplicationFrameWindow");
         if framed && let Some((id, inner)) = inner_packaged_app(window) {
-            return self.app_from_aumid(&id, inner.as_deref());
+            return (self.app_from_aumid(&id, inner.as_deref()), true);
         }
-        self.process_app(pid, exe)
+        (self.process_app(pid, exe), id.is_ok())
     }
 
     /// The app of a process from what the process itself is, without the window's own id.
@@ -527,6 +534,7 @@ mod tests {
             app: app(key, key),
             title: title.into(),
             minimised: false,
+            known: true,
         }
     }
 

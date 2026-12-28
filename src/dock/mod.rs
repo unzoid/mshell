@@ -569,7 +569,7 @@ impl Dock {
             Key::App(key) => active.is_none_or(|own| own.0 != *key),
             _ => false,
         });
-        self.prepare(&alive);
+        self.prepare();
         self.look_around();
         self.refresh();
     }
@@ -580,6 +580,9 @@ impl Dock {
             // It stays away from games, and then Windows animates its windows as always.
             air.genie = genie::Genie::new().ok();
             self.prepared.clear();
+            if air.genie.is_none() && genie::game_running() {
+                self.waits = Some(Instant::now());
+            }
         }
         if let Some(genie) = &mut air.genie {
             genie.effect = if self.settings.genie {
@@ -592,20 +595,23 @@ impl Dock {
     }
 
     /// Windows no longer animates what the genie does.
-    fn prepare(&mut self, alive: &HashSet<isize>) {
+    fn prepare(&mut self) {
         let air = self.air.borrow();
         let (Some(genie), Some(guard)) = (&air.genie, &mut self.guard) else {
             return;
         };
-        if self.waits.is_some_and(|own| own.elapsed() < RETRIES) {
+        if self.waits.is_some() {
             return;
         }
         if !guard.has_windows() {
             self.waits = Some(Instant::now());
             return;
         }
+        let running = self.snapshot.running.iter();
+        let windows = running.flat_map(|own| &own.windows);
+        let alive: HashSet<_> = windows.map(|own| own.hwnd).collect();
         let news = alive.difference(&self.prepared).copied();
-        let gone = self.prepared.difference(alive).copied();
+        let gone = self.prepared.difference(&alive).copied();
         for (own, is_new) in news
             .map(|own| (own, true))
             .chain(gone.map(|own| (own, false)))
@@ -943,6 +949,13 @@ impl Dock {
     fn tick(&mut self) {
         if let Some(own) = &self.taskbar {
             own.keep();
+        }
+        if self.waits.is_some_and(|own| own.elapsed() >= RETRIES) {
+            self.waits = None;
+            if self.air.borrow().genie.is_none() {
+                self.make_genie();
+            }
+            self.prepare();
         }
         self.look_around();
         let front = unsafe { GetForegroundWindow() };

@@ -1,6 +1,6 @@
 //! Runs the whole app on a desktop that nobody sees, and does to its Dock what a hand would do.
 use super::*;
-use crate::desktop;
+use crate::{desktop, guard::Turn};
 use std::{
     path::Path,
     process::Command,
@@ -141,7 +141,8 @@ impl Drop for Other {
     }
 }
 
-fn drive() {
+/// `older` is what another Dock has that is just ending.
+fn drive(older: Turn) {
     let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
     wait("the Dock is shown", |dock| dock.shown);
     assert!(with(|dock| dock.taskbar.is_none()), "no taskbar is touched");
@@ -162,6 +163,8 @@ fn drive() {
     };
     let (one, two) = (find("One"), find("Two"));
     println!("shown {}", with(|dock| dock.items.len()));
+    assert!(with(|dock| dock.prepared.is_empty() && dock.waits.is_some()));
+    drop(older);
 
     // A window goes into the Dock and comes back.
     let tile = Key::Window(one);
@@ -355,6 +358,10 @@ fn drive() {
     }
     until("it leaves", || (high()? <= 2).then_some(()));
 
+    wait("it looks after the windows", |dock| {
+        dock.prepared.contains(&one)
+    });
+
     // Its process also has a window of another app that the Dock can't see, so it goes on.
     with(|dock| apps::force_quit(&item.app.key, &dock.snapshot.running));
     let is_there = |own: isize| unsafe { IsWindow(Some(HWND(own as *mut _))) }.as_bool();
@@ -466,10 +473,11 @@ fn poses() {
 #[test]
 #[ignore = "for the test below"]
 fn child() {
-    work(drive);
+    let older = Turn::now(Turn::WINDOWS).unwrap();
+    work(|| drive(older));
 }
 
-fn work(act: fn()) {
+fn work(act: impl FnOnce() + Send + std::panic::UnwindSafe + 'static) {
     let driver = thread::spawn(move || {
         let done = std::panic::catch_unwind(act);
         unsafe {

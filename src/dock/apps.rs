@@ -56,6 +56,9 @@ pub struct Window {
     pub hwnd: isize,
     pub title: String,
     pub minimised: bool,
+    /// The window itself was asked for its app. One that hangs can't be, and then its process says
+    /// it, which can have windows of several apps.
+    pub known: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

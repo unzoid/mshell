@@ -126,6 +126,7 @@ mod tests {
             hwnd,
             title: String::new(),
             minimised,
+            known: true,
         };
         Running {
             app: app(key),

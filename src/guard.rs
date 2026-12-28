@@ -31,7 +31,7 @@ pub struct Turn(File);
 
 impl Turn {
     /// Looks after the windows that Windows doesn't animate.
-    const WINDOWS: &str = "windows.lock";
+    pub const WINDOWS: &str = "windows.lock";
     /// Changes the taskbar, or the note about it.
     pub const TASKBAR: &str = "taskbar.lock";
 
@@ -171,10 +171,10 @@ pub fn wait() -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(500));
     }
     while !taken.windows.is_empty() {
-        // One of us that began since then looks after the windows until it ends.
+        // One of us that began since then looks after the windows until it ends. Nothing is done to
+        // windows while somebody plays.
         let turn = Turn::wait(Turn::WINDOWS);
-        // Nothing is done to windows while somebody plays.
-        if genie::game_running() {
+        if turn.is_err() || genie::game_running() {
             drop(turn);
             std::thread::sleep(Duration::from_secs(10));
             continue;
