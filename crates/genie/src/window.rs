@@ -77,11 +77,6 @@ pub struct Prepared {
     pub source: Source,
     pub insets: RECT,
 }
-impl Drop for Prepared {
-    fn drop(&mut self) {
-        let _ = self.source.disable(false);
-    }
-}
 impl Prepared {
     pub fn new(source: Source) -> Result<Self> {
         // WINDOWPLACEMENT includes the invisible resizing border. The thumbnail doesn't.

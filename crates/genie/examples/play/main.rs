@@ -254,7 +254,7 @@ fn main() -> Result<()> {
             MsgWaitForMultipleObjectsEx(None, 2, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
         let _ = UnhookWinEvent(hook);
-        dock.forget(h);
+        let _ = dock.forget(h);
         if IsWindow(Some(h)).as_bool() {
             GetWindowThreadProcessId(h, Some(&mut pid));
             ensure!(pid == child.id());
@@ -263,7 +263,7 @@ fn main() -> Result<()> {
         if let Some((child, second)) = other.as_mut() {
             GetWindowThreadProcessId(*second, Some(&mut pid));
             ensure!(pid == child.id() && !IsIconic(*second).as_bool());
-            dock.forget(*second);
+            let _ = dock.forget(*second);
             PostMessageW(Some(*second), WM_CLOSE, WPARAM(0), LPARAM(0))?;
             child.wait()?;
             println!("both restore callbacks {}", done.get());

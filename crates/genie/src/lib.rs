@@ -77,6 +77,18 @@ struct State {
     dev: IDCompositionDesktopDevice,
     _runtime: Runtime,
 }
+/// Windows animates its windows again, except while somebody plays. Then this is left to
+/// [`animate`].
+impl Drop for State {
+    fn drop(&mut self) {
+        if !self.prepared.is_empty() && !game_running() {
+            for own in &self.prepared {
+                let _ = own.source.disable(false);
+            }
+        }
+    }
+}
+
 struct Flight {
     source: Source,
     overlay: Overlay,
@@ -171,11 +183,13 @@ impl Genie {
     }
 
     /// Stop suppressing transitions when the Dock stops tracking this window.
-    pub fn forget(&self, hwnd: HWND) {
-        self.state
-            .borrow_mut()
-            .prepared
-            .retain(|entry| entry.source.hwnd != hwnd);
+    pub fn forget(&self, hwnd: HWND) -> Result<()> {
+        ensure!(!game_running(), "game running");
+        let prepared = &mut self.state.borrow_mut().prepared;
+        for own in prepared.extract_if(.., |own| own.source.hwnd == hwnd) {
+            let _ = own.source.disable(false);
+        }
+        Ok(())
     }
 
     /// Follow the opening slot. The rectangle is the picture inside the slot.

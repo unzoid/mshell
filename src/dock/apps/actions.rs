@@ -11,14 +11,17 @@ use windows::Win32::UI::Shell::{
     SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, SHEmptyRecycleBinW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EnumChildWindows, GetForegroundWindow, GetSystemMetrics,
+    CreateWindowExW, DestroyWindow, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowTextLengthW,
     HWND_TOP, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
     SW_FORCEMINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
     SetWindowPos, ShowWindow, ShowWindowAsync, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
-use super::identity::raise_plan;
+use super::identity::{raise_plan, window_aumid};
+use super::pinned::apps_folder_arg;
+use super::shortcut::read_shortcut;
 use super::win::{Com, is_exe, process_exe, window_class, window_pid};
 use super::{App, AppKey, Launch, Running};
 use crate::spotlight::win_ops;
@@ -123,9 +126,20 @@ pub fn force_quit(app: &AppKey, all: &[Running]) {
     };
     let (own, others) = (windows(own), windows(others));
     spawn("dock-force-quit", move || {
+        let _com = Com::init();
         let with_pid = |hwnd| (hwnd, owner_pid(hwnd));
+        let id = own.first().and_then(|own| window_id(*own));
+        // Windows on another virtual desktop aren't in the Dock.
+        let mut unseen = app_windows();
+        unseen.retain(|hwnd| !own.contains(hwnd));
         let own: Vec<_> = own.into_iter().map(with_pid).collect();
-        let others: Vec<_> = others.into_iter().map(owner_pid).collect();
+        let mut others: Vec<_> = others.into_iter().map(owner_pid).collect();
+        for (hwnd, pid) in unseen.into_iter().map(with_pid) {
+            let shares = own.iter().any(|own| own.1 == pid);
+            if shares && (is_hung(hwnd) || window_id(hwnd) != id) {
+                others.push(pid);
+            }
+        }
         let (ends, closes) = ending(&own, &others);
         for pid in ends {
             let _ = win_ops::terminate_process(pid);
@@ -134,6 +148,34 @@ pub fn force_quit(app: &AppKey, all: &[Running]) {
             let _ = win_ops::close_window(hwnd);
         }
     });
+}
+
+/// All windows that could be of an app, on every virtual desktop.
+fn app_windows() -> Vec<isize> {
+    unsafe extern "system" fn each(hwnd: HWND, all: LPARAM) -> BOOL {
+        unsafe {
+            let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|own| !own.is_invalid());
+            if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 && !tool && !owned
+            {
+                (*(all.0 as *mut Vec<isize>)).push(hwnd.0 as isize);
+            }
+        }
+        true.into()
+    }
+    let mut all = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&raw mut all as isize));
+    }
+    all
+}
+
+fn is_hung(hwnd: isize) -> bool {
+    unsafe { IsHungAppWindow(HWND(hwnd as *mut _)).as_bool() }
+}
+
+fn window_id(hwnd: isize) -> Option<String> {
+    window_aumid(HWND(hwnd as *mut _))
 }
 
 /// Which processes end, and which windows are only asked to close.
@@ -230,11 +272,20 @@ pub fn open_with(app: &App, paths: &[PathBuf]) {
     spawn("dock-open-with", move || {
         if let Some(program) = direct_exe(&app) {
             let _ = Command::new(&program).args(&paths).spawn();
-        } else if let Launch::Id(id) = &app.launch {
-            let _com = Com::init();
-            if let Err(error) = open_in_package(id, &paths) {
-                eprintln!("{} doesn't open that: {error}", app.name);
+            return;
+        }
+        let _com = Com::init();
+        let id = match &app.launch {
+            Launch::Id(id) => Some(id.clone()),
+            Launch::Path(path) => {
+                let shortcut = read_shortcut(path);
+                apps_folder_arg(&shortcut.args).or(shortcut.aumid)
             }
+        };
+        if let Some(id) = id
+            && let Err(error) = open_in_package(&id, &paths)
+        {
+            eprintln!("{} doesn't open that: {error}", app.name);
         }
     });
 }

@@ -105,6 +105,8 @@ const WAITS: Duration = Duration::from_millis(150);
 const HOPS: Duration = Duration::from_secs(20);
 /// An app that wants to be looked at hops for one round.
 const CALLING: Duration = Duration::from_millis(1900);
+/// Whether a game still runs is asked no more often than this.
+const PLAYS: Duration = Duration::from_secs(5);
 /// The first frame waits so long for icons.
 const PATIENCE: Duration = Duration::from_millis(1500);
 
@@ -329,6 +331,8 @@ struct Dock {
     frames: HashMap<isize, RECT>,
     /// Windows that the genie knows.
     prepared: HashSet<isize>,
+    /// When a game was seen last. Nothing is done to windows meanwhile.
+    played: Option<Instant>,
     hand: Hand,
     moved: Option<Moved>,
     began: Instant,
@@ -423,6 +427,7 @@ impl Dock {
             icons: HashMap::new(),
             frames: HashMap::new(),
             prepared: HashSet::new(),
+            played: None,
             hand: Hand::Free,
             moved: None,
             began: Instant::now(),
@@ -590,18 +595,31 @@ impl Dock {
         let (Some(genie), Some(guard)) = (&air.genie, &mut self.guard) else {
             return;
         };
-        self.prepared.retain(|own| {
-            let stays = alive.contains(own);
-            if !stays {
-                genie.forget(HWND(*own as *mut _));
-                guard.forget(*own);
+        if self.played.is_some_and(|own| own.elapsed() < PLAYS) {
+            return;
+        }
+        let news = alive.difference(&self.prepared).copied();
+        let gone = self.prepared.difference(alive).copied();
+        for (own, is_new) in news
+            .map(|own| (own, true))
+            .chain(gone.map(|own| (own, false)))
+            .collect::<Vec<_>>()
+        {
+            let hwnd = HWND(own as *mut _);
+            // The second process hears of it before it is done, and only forgets it after that.
+            let done = match is_new {
+                true => guard.remember(own).is_ok() && genie.prepare(hwnd).is_ok(),
+                false => genie.forget(hwnd).is_ok(),
+            };
+            if !done && genie::game_running() {
+                self.played = Some(Instant::now());
+                return;
             }
-            stays
-        });
-        for own in alive {
-            if !self.prepared.contains(own) && guard.remember(*own).is_ok() {
-                self.prepared.insert(*own);
-                let _ = genie.prepare(HWND(*own as *mut _));
+            if is_new {
+                self.prepared.insert(own);
+            } else {
+                self.prepared.remove(&own);
+                guard.forget(own);
             }
         }
     }
@@ -1233,6 +1251,9 @@ impl Dock {
     fn let_go(&mut self) {
         if matches!(self.hand, Hand::Free | Hand::Menu { .. }) {
             return;
+        }
+        if let Hand::Sizes { .. } = self.hand {
+            return self.up();
         }
         self.hand = Hand::Free;
         self.moved = None;

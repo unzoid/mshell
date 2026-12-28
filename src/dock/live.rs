@@ -13,13 +13,18 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{CloseHandle, WAIT_OBJECT_0},
-        Graphics::Gdi::HBRUSH,
+        Graphics::{
+            Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+            Gdi::HBRUSH,
+        },
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, StructuredStorage::PROPVARIANT},
         System::Threading::{
             CreateProcessW, GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
             STARTUPINFOW, TerminateProcess, WaitForSingleObject,
         },
+        UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
     },
-    core::{HSTRING, PWSTR},
+    core::{BOOL, HSTRING, PWSTR},
 };
 
 windows::core::link!("user32.dll" "system" fn CreateDesktopW(name: PCWSTR, device: isize, mode: isize, flags: u32, access: u32, security: isize) -> isize);
@@ -143,7 +148,7 @@ fn drive() {
     let windows = Command::new(std::env::current_exe().unwrap())
         .args(["dock::live::two_windows", "--exact", "--ignored"])
         .spawn();
-    let windows = Other(windows.unwrap());
+    let mut windows = Other(windows.unwrap());
     let ours = |dock: &Dock| {
         let mut all = dock.items.iter();
         let own = all.find(|own| own.windows().iter().any(|own| own.title == "One"));
@@ -350,6 +355,15 @@ fn drive() {
     }
     until("it leaves", || (high()? <= 2).then_some(()));
 
+    // Its process also has a window of another app that the Dock can't see, so it goes on.
+    with(|dock| apps::force_quit(&item.app.key, &dock.snapshot.running));
+    let is_there = |own: isize| unsafe { IsWindow(Some(HWND(own as *mut _))) }.as_bool();
+    until("both are closed", || {
+        (!is_there(one) && !is_there(two)).then_some(())
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(windows.0.try_wait().unwrap().is_none(), "it was ended");
+
     // Everything of Windows comes back in the end.
     drop(windows);
     wait("they are out of the Dock", |dock| dock.shelf.0.is_empty());
@@ -372,14 +386,26 @@ fn two_windows() {
             ..Default::default()
         };
         assert_ne!(RegisterClassW(&class), 0);
-        for (title, x) in [(w!("One"), 100), (w!("Two"), 700)] {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let another = w!("Another app");
+        for (title, x) in [(w!("One"), 100), (w!("Two"), 700), (another, 900)] {
             let style = WS_OVERLAPPEDWINDOW;
             let (kind, own) = (class.lpszClassName, Some(instance));
             let none = WINDOW_EX_STYLE(0);
             let own = CreateWindowExW(
                 none, kind, title, style, x, 500, 500, 400, None, None, own, None,
             );
-            let _ = ShowWindow(own.unwrap(), SW_SHOWNOACTIVATE);
+            let own = own.unwrap();
+            if title == another {
+                // As if it was on another virtual desktop.
+                let hides = BOOL::from(true);
+                let size = size_of::<BOOL>() as u32;
+                DwmSetWindowAttribute(own, DWMWA_CLOAK, (&raw const hides).cast(), size).unwrap();
+                let store: IPropertyStore = SHGetPropertyStoreForWindow(own).unwrap();
+                let id = PROPVARIANT::from("GlassShell.Another");
+                store.SetValue(&apps::PKEY_APP_USER_MODEL_ID, &id).unwrap();
+            }
+            let _ = ShowWindow(own, SW_SHOWNOACTIVATE);
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

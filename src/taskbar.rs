@@ -1,6 +1,6 @@
 //! The taskbar of Windows goes out of the way while the Dock takes its place.
 use crate::{dock::process_exe, guard::Guard};
-use std::io;
+use std::{io, time::Duration};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT},
@@ -119,8 +119,10 @@ mod note {
     }
 }
 
-fn show(stayed: bool) {
-    if stayed {
+/// Returns whether the taskbar is as it was. While Explorer starts again there is none.
+fn show(stayed: bool) -> bool {
+    let Some(main) = main() else { return false };
+    if stayed && is_hiding_itself() {
         hide_itself(false);
     }
     for own in all() {
@@ -128,7 +130,17 @@ fn show(stayed: bool) {
             let _ = ShowWindowAsync(own, SW_SHOWNA);
         }
     }
-    note::forget();
+    let shown = || unsafe { IsWindowVisible(main) }.as_bool() && !(stayed && is_hiding_itself());
+    let done = (0..20).any(|_| {
+        shown() || {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    if done {
+        note::forget();
+    }
+    done
 }
 
 /// The upper edge of a taskbar that is at the bottom of the main screen and stays there.
@@ -140,11 +152,11 @@ pub fn top() -> Option<i32> {
     (wide && at.top > 0 && !is_hiding_itself()).then_some(at.top)
 }
 
-/// Undoes what a process did that ended without doing so itself.
-pub fn bring_back(process: u32) {
-    if let Some(own) = note::read().filter(|own| own.owner == process) {
-        show(own.stayed);
-    }
+/// Undoes what a process did that ended without doing so itself. Returns whether nothing of that
+/// is left.
+pub fn bring_back(process: u32) -> bool {
+    let own = note::read().filter(|own| own.owner == process);
+    own.is_none_or(|own| show(own.stayed))
 }
 
 /// As long as this is kept, the taskbar of Windows is not there.
@@ -183,6 +195,7 @@ impl Hidden {
     }
 }
 
+/// If the taskbar can't be shown now, the note stays for the [`Guard`].
 impl Drop for Hidden {
     fn drop(&mut self) {
         // Another one of us may have hidden it after this one did.

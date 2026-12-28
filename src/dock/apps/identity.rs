@@ -442,7 +442,7 @@ fn foreground_window(counted: &[isize]) -> Option<isize> {
 
 /// `System.AppUserModel.ID` that the window itself carries. A frozen window is not asked, since
 /// its property store lives in its process; the process answers for it instead.
-fn window_aumid(hwnd: HWND) -> Option<String> {
+pub(crate) fn window_aumid(hwnd: HWND) -> Option<String> {
     if unsafe { IsHungAppWindow(hwnd).as_bool() } {
         return None;
     }

@@ -23,6 +23,8 @@ pub use actions::{
 };
 pub use pinned::{opens_at_login, pinned, set_opens_at_login};
 pub use watcher::Watcher;
+#[cfg(test)]
+pub(crate) use win::PKEY_APP_USER_MODEL_ID;
 pub use win::process_exe;
 
 /// The same app always has the same key: its app user model id, or else the path of its program,

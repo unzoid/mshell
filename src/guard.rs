@@ -18,26 +18,18 @@ const READY: &str = "waits";
 /// The second process says that it is there within this time, or it isn't trusted.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// Ends when nobody keeps it.
-struct Process(Child);
-
-/// By then everything was given back already.
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
+/// The second process also finishes what could not be given back at a normal end, and then ends too.
 pub struct Guard {
-    #[cfg_attr(not(test), expect(dead_code, reason = "is only kept"))]
-    process: Process,
     /// Windows closes this when we end, which is what the second process waits for.
     hears: ChildStdin,
 }
 
 impl Guard {
     pub fn new() -> io::Result<Self> {
+        Self::start().map(|own| own.0)
+    }
+
+    fn start() -> io::Result<(Self, Child)> {
         #[cfg(not(test))]
         let how = ["--guard"];
         #[cfg(test)]
@@ -55,22 +47,19 @@ impl Guard {
             .creation_flags((DETACHED_PROCESS | CREATE_NO_WINDOW).0)
             .spawn()?;
         let none = || io::Error::other("nobody waits to bring it back");
-        let hears = process.stdin.take().ok_or_else(none)?;
+        let mut hears = process.stdin.take().ok_or_else(none)?;
         let says = process.stdout.take().ok_or_else(none)?;
-        let mut own = Self {
-            process: Process(process),
-            hears,
-        };
         let (tell, told) = mpsc::channel();
         std::thread::spawn(move || {
             let mut lines = BufReader::new(says).lines().map_while(Result::ok);
             let _ = tell.send(lines.any(|line| line.ends_with(READY)));
         });
         if told.recv_timeout(PATIENCE) != Ok(true) {
+            let _ = process.kill();
             return Err(none());
         }
-        writeln!(own.hears, "process {}", std::process::id())?;
-        Ok(own)
+        writeln!(hears, "process {}", std::process::id())?;
+        Ok((Self { hears }, process))
     }
 
     /// Windows no longer animates this window, until we end.
@@ -116,7 +105,13 @@ pub fn wait() -> io::Result<()> {
     for line in io::stdin().lines().map_while(Result::ok) {
         taken.hear(&line);
     }
-    taskbar::bring_back(taken.process);
+    // Explorer may just be starting again. The note stays if it never does.
+    for _ in 0..600 {
+        if taskbar::bring_back(taken.process) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     // Nothing is done to windows while somebody plays.
     while !taken.windows.is_empty() && genie::game_running() {
         std::thread::sleep(Duration::from_secs(10));
@@ -139,14 +134,13 @@ mod tests {
 
     #[test]
     fn the_second_process_ends_with_the_first() {
-        let mut own = Guard::new().unwrap();
+        let (mut own, mut process) = Guard::start().unwrap();
         own.remember(1).unwrap();
         own.forget(1);
-        let Guard { mut process, hears } = own;
-        assert!(process.0.try_wait().unwrap().is_none());
-        // What Windows does when the first one ends.
-        drop(hears);
-        process.0.wait().unwrap();
+        assert!(process.try_wait().unwrap().is_none());
+        // Windows does the same when the first one is killed.
+        drop(own);
+        process.wait().unwrap();
     }
 
     #[test]
