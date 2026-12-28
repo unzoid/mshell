@@ -1,3 +1,6 @@
+[workspace]
+members = ["crates/*"]
+
 [package]
 name = "glass-shell"
 version = "0.1.0"
@@ -8,6 +11,8 @@ publish = false
 debug = 0
 
 [dependencies]
+genie = { path = "crates/genie" }
+icon-looks = { path = "crates/icon-looks" }
 anyhow = "1"
 serde_json = "1"
 tempfile = "3"

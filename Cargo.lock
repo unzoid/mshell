@@ -1483,6 +1483,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "genie"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1532,8 +1542,10 @@ name = "glass-shell"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "genie",
  "gpui",
  "gpui_platform",
+ "icon-looks",
  "resvg",
  "serde_json",
  "tempfile",
@@ -2160,6 +2172,13 @@ checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
  "zeroize",
+]
+
+[[package]]
+name = "icon-looks"
+version = "0.1.0"
+dependencies = [
+ "tiny-skia",
 ]
 
 [[package]]

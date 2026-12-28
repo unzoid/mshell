@@ -1,0 +1,11 @@
+[package]
+name = "genie"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+windows-core = "0.62"
+windows-numerics = "0.3"
+windows = { version = "0.62", features = ["Win32_Foundation"] }
