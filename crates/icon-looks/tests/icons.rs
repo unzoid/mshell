@@ -166,6 +166,30 @@ fn dark_reverses_black_ink() {
 }
 
 #[test]
+fn very_round_plate_carries_colour_through_its_old_corner() {
+    let source = image(256, |x, y| {
+        let dx = ((x - 128).abs() - 18).max(0);
+        let dy = ((y - 128).abs() - 18).max(0);
+        if dx * dx + dy * dy > 110 * 110 {
+            Pixel::TRANSPARENT
+        } else {
+            rgb(16, 54, 164)
+        }
+    });
+    let p = Icon::new(&source).draw(Look::Default, 104).art;
+    assert!(p.pixel(10, 10).unwrap().red() < 50);
+    assert_eq!(p.pixel(14, 14), Some(rgb(16, 54, 164)));
+}
+
+#[test]
+fn even_a_black_tint_retains_the_sign() {
+    let p = Icon::new(&disc())
+        .draw(Look::Tinted(Shade::Dark, [0; 3]), 101)
+        .art;
+    assert!(p.pixel(50, 50).unwrap().red() > p.pixel(50, 20).unwrap().red() + 65);
+}
+
+#[test]
 #[ignore = "run in release, optionally with ICON_SAMPLES pointing at a directory of input PNGs"]
 fn speed() {
     use std::{

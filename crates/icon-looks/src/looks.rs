@@ -17,7 +17,12 @@ impl Glass {
     fn new(look: Look) -> Option<Self> {
         let (ground, opacity, ink) = match look {
             Look::Clear(Shade::Dark) => ([0.; 3], 0.54, [255.; 3]),
-            Look::Tinted(Shade::Dark, tint) => ([0.; 3], 0.54, tint.map(f32::from)),
+            Look::Tinted(Shade::Dark, tint) => {
+                let ink = tint.map(f32::from);
+                // Even the black end of the picker needs a visible sign.
+                let lift = (120. - high(ink)).max(0.) / 255.;
+                ([0.; 3], 0.54, mix(ink, [255.; 3], lift))
+            }
             Look::Clear(Shade::Light) => ([127.5; 3], 0.64, [255.; 3]),
             Look::Tinted(Shade::Light, tint) => {
                 // IconKit mixes nine tenths of the tint with middle grey in linear light.

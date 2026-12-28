@@ -61,6 +61,92 @@ fn chord(src: &Source, base: Rgb, y: f32) -> Rgb {
     }
 }
 
+fn disc_radius(source: &Source) -> Option<f32> {
+    // A multicolour wheel, dial or glossy button needs its own outline.
+    let outer = ring(source, 0.47);
+    let across = ring(source, 0.44);
+    let jumps = across
+        .iter()
+        .zip(&outer)
+        .filter(|(a, b)| difference(**a, **b) > 30.)
+        .count();
+    let mismatch = across
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| difference(**a, across[(144 - i) % 96]) > 38.)
+        .count();
+    let detail = across
+        .iter()
+        .zip(across.iter().cycle().skip(1))
+        .filter(|(a, b)| difference(**a, **b) > 24.)
+        .count();
+    if mismatch > 30 || detail > 9 {
+        return None;
+    }
+    // A light keyline can be dropped, but keep a dial with its bezel.
+    if jumps >= 90 && outer.iter().all(|c| low(*c) > 198.) {
+        return Some(0.435);
+    }
+    (jumps <= 10).then_some(0.49)
+}
+
+#[derive(Default)]
+struct SignStats {
+    count: usize,
+    pale: usize,
+    black: usize,
+    width: f32,
+    offset: f32,
+}
+
+fn sign_stats(source: &Source, ground: Rgb, flat: bool) -> SignStats {
+    if source.shape == Shape::Loose {
+        return SignStats::default();
+    }
+    let (mut sx, mut sy) = (0., 0.);
+    let mut left = 64;
+    let mut right = 0;
+    let (mut count, mut pale, mut black) = (0, 0, 0);
+    for j in 0..64 {
+        let v = (j as f32 + 0.5) / 64.;
+        let bg = if source.shape == Shape::Disc && !flat {
+            chord(source, ground, v)
+        } else {
+            ground
+        };
+        for i in 0..64 {
+            let u = (i as f32 + 0.5) / 64.;
+            let r = (u - 0.5).powi(2) + (v - 0.5).powi(2);
+            if r > 0.46 * 0.46 {
+                continue;
+            }
+            let c = straight(source.pixel(u, v));
+            if difference(c, bg) > 72. {
+                count += 1;
+                sx += u - 0.5;
+                sy += v - 0.5;
+                pale += usize::from(low(c) > 170.);
+                black += usize::from(high(c) < 68.);
+                left = left.min(i);
+                right = right.max(i);
+            }
+        }
+    }
+
+    let width = if count == 0 {
+        0.
+    } else {
+        (right + 1 - left) as f32 / 64.
+    };
+    SignStats {
+        count,
+        pale,
+        black,
+        width,
+        offset: sx.hypot(sy) / count.max(1) as f32,
+    }
+}
+
 impl<'a> Layers<'a> {
     pub fn new(mut source: Source<'a>) -> Self {
         let samples = ring(&source, 0.425);
@@ -71,33 +157,9 @@ impl<'a> Layers<'a> {
         let mut radius = 0.49;
 
         if source.shape == Shape::Disc {
-            // A multicolour wheel, dial or glossy button needs its own outline.
-            let outer = ring(&source, 0.47);
-            let across = ring(&source, 0.44);
-            let jumps = across
-                .iter()
-                .zip(&outer)
-                .filter(|(a, b)| difference(**a, **b) > 30.)
-                .count();
-            let mismatch = across
-                .iter()
-                .enumerate()
-                .filter(|(i, a)| difference(**a, across[(144 - i) % 96]) > 38.)
-                .count();
-            let detail = across
-                .iter()
-                .zip(across.iter().cycle().skip(1))
-                .filter(|(a, b)| difference(**a, **b) > 24.)
-                .count();
-            if mismatch > 30 || detail > 9 || (jumps > 10 && jumps < 90) {
-                source.shape = Shape::Loose;
-            } else if jumps >= 90 {
-                // Keep the inside of a light keyline, but discard a dial with a metal bezel.
-                if outer.iter().all(|c| low(*c) > 198.) {
-                    radius = 0.435
-                } else {
-                    source.shape = Shape::Loose
-                }
+            match disc_radius(&source) {
+                Some(r) => radius = r,
+                None => source.shape = Shape::Loose,
             }
         }
         if source.shape == Shape::Plate {
@@ -112,45 +174,22 @@ impl<'a> Layers<'a> {
             }
         }
 
-        let mut left = 64;
-        let mut right = 0;
-        let (mut count, mut pale, mut black) = (0, 0, 0);
-        for j in 0..64 {
-            let v = (j as f32 + 0.5) / 64.;
-            let bg = if source.shape == Shape::Disc && !flat {
-                chord(&source, ground, v)
-            } else {
-                ground
-            };
-            for i in 0..64 {
-                let u = (i as f32 + 0.5) / 64.;
-                let r = (u - 0.5).powi(2) + (v - 0.5).powi(2);
-                if r > 0.46 * 0.46 {
-                    continue;
-                }
-                let c = straight(source.pixel(u, v));
-                if difference(c, bg) > 72. {
-                    count += 1;
-                    pale += usize::from(low(c) > 170.);
-                    black += usize::from(high(c) < 68.);
-                    left = left.min(i);
-                    right = right.max(i);
-                }
-            }
+        let sign = sign_stats(&source, ground, flat);
+        let pale_sign = sign.pale * 2 > sign.count;
+        let black_sign = sign.black * 2 > sign.count;
+        // If only a folded corner differs, keep the page it belongs to.
+        if source.shape == Shape::Plate && black_sign && sign.offset > 0.20 {
+            source.shape = Shape::Loose;
         }
-        let pale_sign = pale * 2 > count;
-        let black_sign = black * 2 > count;
+        let varied = samples
+            .iter()
+            .filter(|c| difference(**c, ground) > 40.)
+            .count();
         let picture = source.shape == Shape::Plate
-            && !pale_sign
-            && !black_sign
             && luma(ground) > 75.
-            && samples
-                .iter()
-                .filter(|c| difference(**c, ground) > 40.)
-                .count()
-                > 20;
+            && (varied > 60 || (varied > 20 && !pale_sign && !black_sign));
         let scale = match source.shape {
-            Shape::Disc if count > 25 => (0.735 * 64. / (right + 1 - left) as f32).clamp(1., 1.24),
+            Shape::Disc if sign.count > 25 => (0.735 / sign.width).clamp(1., 1.24),
             Shape::Loose => 0.73,
             _ => 1.,
         };
@@ -232,10 +271,10 @@ impl<'a> Layers<'a> {
         // old corner was rounder than ours. Leave the centre at its own size.
         let mut u = x.clamp(self.inset, 1. - self.inset);
         let mut v = y.clamp(self.inset, 1. - self.inset);
-        if (u - 0.5).abs() > 0.22 && (v - 0.5).abs() > 0.22 {
+        if (u - 0.5).abs() > 0.10 && (v - 0.5).abs() > 0.10 {
             let dx = (0.5 - u).signum() * self.inset * 0.72;
             let dy = (0.5 - v).signum() * self.inset * 0.72;
-            for _ in 0..20 {
+            for _ in 0..36 {
                 if self.source.pixel(u - dx, v - dy).alpha() > 242 {
                     break;
                 }
@@ -246,28 +285,73 @@ impl<'a> Layers<'a> {
         self.source.sample(u, v).0
     }
 
+    fn disc(&self, x: f32, y: f32, bg: Rgb) -> Rgb {
+        let u = (x - 0.5) / self.scale;
+        let v = (y - 0.5) / self.scale;
+        if u * u + v * v > self.radius * self.radius {
+            // Carry an arm that crosses the old circle out to the edge.
+            if self.radius > 0.48 && v.abs() < 0.4 && !self.flat {
+                let end = (self.radius * self.radius - v * v).sqrt() * u.signum();
+                let c = self.source.sample(0.5 + end, 0.5 + v).0;
+                if difference(c, bg) > 60. { c } else { bg }
+            } else {
+                bg
+            }
+        } else {
+            self.source.sample(0.5 + u, 0.5 + v).0
+        }
+    }
+
+    fn pale(&self, c: Rgb, bg: Rgb, y: f32) -> (Rgb, f32, f32) {
+        let base = luma(bg);
+        let mut color = c;
+        // A light glyph on colour. The darkest channel gives the most
+        // separation, even on a bright blue plate.
+        let strength = ((low(c) - low(bg) - 5.) / (244. - low(bg)).max(25.)).clamp(0., 1.);
+        let shaped = self.source.shape == Shape::Plate && !self.flat && luma(self.ground) > 55.;
+        let a = if shaped {
+            // A coloured highlight on the ground is still saturated.
+            // A pale sign loses chroma even where its lower half is in shade.
+            let achromatic = 1. - (high(c) - low(c)) / (high(bg) - low(bg)).max(25.);
+            let separation = (0.6 * strength + 0.4 * achromatic).min(1.5 * strength);
+            ((separation - 0.18) * 5.).clamp(0., 1.)
+        } else {
+            (strength * 1.2).min(1.)
+        };
+        if self.flat
+            && base < 115.
+            && base > 55.
+            && high(bg) - low(bg) > 90.
+            && self.source.shape == Shape::Plate
+        {
+            // Flat, saturated grounds get the deep top and pale reflection
+            // of a coloured glass plate.
+            let top = bg.map(|k| (k * 0.51 - 13.).max(0.));
+            let bottom = mix(bg, [255.; 3], 0.17);
+            let t = ((y - 0.065) / 0.88).clamp(0., 1.);
+            let plate = mix(top, bottom, t);
+            let sign = mix([255.; 3], bottom, 0.6 * y * y);
+            color = mix(plate, sign, strength);
+        }
+        let tone = if shaped {
+            a * (0.62 + 0.38 * strength)
+        } else {
+            strength
+        };
+        if self.source.shape == Shape::Disc && self.flat {
+            let ink = mix([255.; 3], bg, 0.21 * y * y);
+            color = mix(bg, ink, strength);
+        }
+        (color, a, tone)
+    }
+
     pub fn at(&self, x: f32, row: &Row) -> Sample {
         let y = row.y;
         let bg = mix(row.background, row.right, (x - 0.105) / 0.79);
         let c = match self.source.shape {
             Shape::Loose => return self.loose(x, y),
             Shape::Plate => self.square(x, y),
-            Shape::Disc => {
-                let u = (x - 0.5) / self.scale;
-                let v = (y - 0.5) / self.scale;
-                if u * u + v * v > self.radius * self.radius {
-                    // Carry an arm that crosses the old circle out to the edge.
-                    if self.radius > 0.48 && v.abs() < 0.4 && !self.flat {
-                        let end = (self.radius * self.radius - v * v).sqrt() * u.signum();
-                        let c = self.source.sample(0.5 + end, 0.5 + v).0;
-                        if difference(c, bg) > 60. { c } else { bg }
-                    } else {
-                        bg
-                    }
-                } else {
-                    self.source.sample(0.5 + u, 0.5 + v).0
-                }
-            }
+            Shape::Disc => self.disc(x, y, bg),
         };
         let light = luma(c);
         let base = luma(bg);
@@ -283,43 +367,8 @@ impl<'a> Layers<'a> {
         }
         let mut color = c;
         let (alpha, mono) = if self.pale_sign && low(self.ground) < 150. {
-            // A light glyph on colour. The darkest channel gives the most
-            // separation, even on a bright blue plate.
-            let strength = ((low(c) - low(bg) - 5.) / (244. - low(bg)).max(25.)).clamp(0., 1.);
-            let shaped = self.source.shape == Shape::Plate && !self.flat && luma(self.ground) > 55.;
-            let a = if shaped {
-                // A coloured highlight on the ground is still saturated.
-                // A pale sign loses chroma even where its lower half is in shade.
-                let achromatic = 1. - (high(c) - low(c)) / (high(bg) - low(bg)).max(25.);
-                let separation = (0.6 * strength + 0.4 * achromatic).min(1.5 * strength);
-                ((separation - 0.18) * 5.).clamp(0., 1.)
-            } else {
-                (strength * 1.2).min(1.)
-            };
-            if self.flat
-                && base < 115.
-                && base > 55.
-                && high(bg) - low(bg) > 90.
-                && self.source.shape == Shape::Plate
-            {
-                // Flat, saturated grounds get the deep top and pale reflection
-                // of a coloured glass plate.
-                let top = bg.map(|k| (k * 0.51 - 13.).max(0.));
-                let bottom = mix(bg, [255.; 3], 0.17);
-                let t = ((y - 0.065) / 0.88).clamp(0., 1.);
-                let plate = mix(top, bottom, t);
-                let sign = mix([255.; 3], bottom, 0.6 * y * y);
-                color = mix(plate, sign, strength);
-            }
-            let tone = if shaped {
-                a * (0.62 + 0.38 * strength)
-            } else {
-                strength
-            };
-            if self.source.shape == Shape::Disc && self.flat {
-                let ink = mix([255.; 3], bg, 0.21 * y * y);
-                color = mix(bg, ink, strength);
-            }
+            let (lit, a, tone) = self.pale(c, bg, y);
+            color = lit;
             (a, tone)
         } else if self.black_sign {
             let a = ((base - light) / (base - 20.).max(1.)).clamp(0., 1.);

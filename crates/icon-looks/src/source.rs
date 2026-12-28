@@ -45,6 +45,7 @@ impl<'a> Source<'a> {
         let pixels = &pixels[top * stride + left..];
         let mut count = 0;
         let mut errors = 0;
+        let mut missing = 0;
         let (mut sx, mut sy, mut white, mut black) = (0., 0., 0, 0);
         for y in 0..h {
             for x in 0..w {
@@ -52,7 +53,9 @@ impl<'a> Source<'a> {
                 let u = (x as f32 + 0.5) / w as f32 - 0.5;
                 let v = (y as f32 + 0.5) / h as f32 - 0.5;
                 let solid = p.alpha() >= cutoff;
-                errors += usize::from(solid != (u * u + v * v <= 0.25));
+                let inside = u * u + v * v <= 0.25;
+                errors += usize::from(solid != inside);
+                missing += usize::from(!solid && inside);
                 if solid {
                     count += 1;
                     sx += u;
@@ -68,7 +71,12 @@ impl<'a> Source<'a> {
         let aspect = w.min(h) as f32 / w.max(h) as f32;
         let shape = if aspect < 0.948 || peak < 200 {
             Shape::Loose
-        } else if n / area > 0.915 && aspect > 0.985 {
+        } else if aspect > 0.985
+            && (n / area > 0.915
+                || (n / area > 0.81
+                    && missing as f32 / area < 0.003
+                    && sx.abs() + sy.abs() < 0.008 * n))
+        {
             Shape::Plate
         } else if errors as f32 / area < 0.021 {
             Shape::Disc
