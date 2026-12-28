@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="bodyClip">
+      <path d="M 58 116 L 966 116 L 866 908 C 857 974 810 1020 744 1020 L 280 1020 C 214 1020 167 974 158 908 Z"/>
+    </clipPath>
+    <linearGradient id="backWallGrad" x1="512" y1="58" x2="512" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#484848" stop-opacity="0.60"/>
+      <stop offset="100%" stop-color="#282828" stop-opacity="0.48"/>
+    </linearGradient>
+    <linearGradient id="frontWallH" x1="58" y1="512" x2="966" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6a6a6a" stop-opacity="0.74"/>
+      <stop offset="6%" stop-color="#4c4c4c" stop-opacity="0.72"/>
+      <stop offset="16%" stop-color="#3f3f3f" stop-opacity="0.70"/>
+      <stop offset="50%" stop-color="#484848" stop-opacity="0.68"/>
+      <stop offset="84%" stop-color="#3f3f3f" stop-opacity="0.70"/>
+      <stop offset="94%" stop-color="#4c4c4c" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#6a6a6a" stop-opacity="0.74"/>
+    </linearGradient>
+    <linearGradient id="frontWallV" x1="512" y1="172" x2="512" y2="1020" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1a1a1a" stop-opacity="0.28"/>
+      <stop offset="8%" stop-color="#303030" stop-opacity="0.08"/>
+      <stop offset="54%" stop-color="#585858" stop-opacity="0.0"/>
+      <stop offset="86%" stop-color="#909090" stop-opacity="0.10"/>
+      <stop offset="95%" stop-color="#aaaaaa" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#282828" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="bottomThick" x1="512" y1="918" x2="512" y2="1020" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#989898" stop-opacity="0.16"/>
+      <stop offset="76%" stop-color="#aeaeae" stop-opacity="0.19"/>
+      <stop offset="100%" stop-color="#262626" stop-opacity="0.36"/>
+    </linearGradient>
+    <filter id="softBlur" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="20"/>
+    </filter>
+  </defs>
+
+  <!-- Back inner cavity -->
+  <path d="M 62 114 C 62 76 108 58 180 58 L 844 58 C 916 58 962 76 962 114 C 962 154 916 174 844 174 L 180 174 C 108 174 62 154 62 114 Z" fill="url(#backWallGrad)"/>
+  <path d="M 78 114 C 78 86 120 70 184 70 L 840 70 C 904 70 946 86 946 114" fill="none" stroke="#181818" stroke-width="8" stroke-opacity="0.52"/>
+
+  <!-- Dark translucent frosted walls -->
+  <g clip-path="url(#bodyClip)">
+    <path d="M 58 116 C 58 156 106 176 180 176 L 844 176 C 918 176 966 156 966 116 L 866 908 C 857 974 810 1020 744 1020 L 280 1020 C 214 1020 167 974 158 908 Z" fill="url(#frontWallH)"/>
+    <path d="M 58 116 C 58 156 106 176 180 176 L 844 176 C 918 176 966 156 966 116 L 866 908 C 857 974 810 1020 744 1020 L 280 1020 C 214 1020 167 974 158 908 Z" fill="url(#frontWallV)"/>
+
+    <path d="M 74 132 L 172 908 C 180 964 220 1004 282 1004" fill="none" stroke="#929292" stroke-width="18" stroke-opacity="0.12" filter="url(#softBlur)"/>
+    <path d="M 950 132 L 852 908 C 844 964 804 1004 742 1004" fill="none" stroke="#929292" stroke-width="18" stroke-opacity="0.12" filter="url(#softBlur)"/>
+
+    <rect x="132" y="918" width="760" height="104" fill="url(#bottomThick)"/>
+  </g>
+
+  <path d="M 58 116 L 158 908 C 167 974 214 1020 280 1020 L 744 1020 C 810 1020 857 974 866 908 L 966 116" fill="none" stroke="#888888" stroke-width="3.5" stroke-opacity="0.24"/>
+
+  <!-- Crisp light grey rim -->
+  <path d="M 62 114 C 62 76 108 58 180 58 L 844 58 C 916 58 962 76 962 114 C 962 154 916 174 844 174 L 180 174 C 108 174 62 154 62 114 Z" fill="none" stroke="#d4d4d4" stroke-width="10.5" stroke-opacity="0.94"/>
+  <path d="M 70 116 C 70 150 114 168 182 168 L 842 168 C 910 168 954 150 954 116" fill="none" stroke="#181818" stroke-width="3.5" stroke-opacity="0.54"/>
+</svg>
