@@ -1,0 +1,369 @@
+//! Runs the whole app on a desktop that nobody sees, and does to its Dock what a hand would do.
+use super::*;
+use crate::desktop;
+use std::{path::Path, process::Command, sync::Mutex, thread};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{
+            CreateProcessW, GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+            STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+        },
+    },
+    core::{HSTRING, PWSTR},
+};
+
+windows::core::link!("user32.dll" "system" fn CreateDesktopW(name: PCWSTR, device: isize, mode: isize, flags: u32, access: u32, security: isize) -> isize);
+windows::core::link!("user32.dll" "system" fn CloseDesktop(desktop: isize) -> i32);
+
+pub const PROBE: u32 = WM_APP + 90;
+/// Where the pointer is, which belongs to the desktop that somebody sees.
+pub static POINTER: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+type Act<'a> = Box<dyn FnOnce(&mut Dock) + 'a>;
+
+pub fn run(l: LPARAM) -> LRESULT {
+    let act = unsafe { &mut *(l.0 as *mut Option<Act>) };
+    DOCK.with(|cell| {
+        if let Ok(mut own) = cell.try_borrow_mut()
+            && let (Some(own), Some(act)) = (own.as_mut(), act.take())
+        {
+            act(own);
+        }
+    });
+    LRESULT(0)
+}
+
+fn input() -> Option<HWND> {
+    unsafe { FindWindowW(CLASS, None) }.ok()
+}
+
+fn until<R>(what: &str, mut own: impl FnMut() -> Option<R>) -> R {
+    let began = Instant::now();
+    loop {
+        if let Some(own) = own() {
+            return own;
+        }
+        assert!(began.elapsed() < Duration::from_secs(12), "never: {what}");
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn with<R>(mut act: impl FnMut(&mut Dock) -> R) -> R {
+    until("the Dock answers", || {
+        let mut result = None;
+        let mut own: Option<Act> = Some(Box::new(|dock| result = Some(act(dock))));
+        let to = LPARAM(&raw mut own as isize);
+        unsafe { SendMessageW(input()?, PROBE, None, Some(to)) };
+        drop(own);
+        result
+    })
+}
+
+fn wait(what: &str, mut own: impl FnMut(&mut Dock) -> bool) {
+    until(what, || with(&mut own).then_some(()));
+}
+
+fn mouse(msg: u32, to: (i32, i32)) {
+    *POINTER.lock().unwrap() = Some(to);
+    unsafe {
+        SendMessageW(input().unwrap(), msg, None, None);
+    }
+}
+
+fn click(to: (i32, i32)) {
+    mouse(WM_LBUTTONDOWN, to);
+    mouse(WM_LBUTTONUP, to);
+}
+
+fn place(key: &Key) -> (i32, i32) {
+    with(|dock| {
+        let own = dock.view.update(|view, _, _| view.place(key));
+        let (middle, _) = own.flatten()?;
+        let around = dock.air.borrow().place;
+        let scale = dock.screen.scale;
+        let x = around.x + around.w as i32 / 2 + (middle * scale) as i32;
+        Some((x, dock.screen.whole.bottom - (40. * scale) as i32))
+    })
+    .unwrap_or_else(|| panic!("{key:?} is not there"))
+}
+
+/// Opens a menu and gives the middle of the row that says `row`, and whether it is lit there.
+fn in_menu(row: &str) -> (i32, i32) {
+    let at = until(row, || {
+        with(|dock| dock.menu.update(|menu, _, _| menu.finds(row)).flatten())
+    });
+    with(|dock| {
+        let own = |v: gpui::Pixels| (f64::from(f32::from(v)) * dock.screen.scale) as i32;
+        (dock.menu_at.x + own(at.x), dock.menu_at.y + own(at.y))
+    })
+}
+
+fn is_minimised(own: isize) -> bool {
+    unsafe { IsIconic(HWND(own as *mut _)).as_bool() }
+}
+
+fn kept(folder: &Path) -> serde_json::Value {
+    let file = folder.join("Glass Shell").join("dock.json");
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Another app, which ends with the test.
+struct Other(std::process::Child);
+
+impl Drop for Other {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn drive() {
+    let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    wait("the Dock is shown", |dock| dock.shown);
+    assert!(with(|dock| dock.taskbar.is_none()), "no taskbar is touched");
+    let windows = Command::new(std::env::current_exe().unwrap())
+        .args(["dock::live::two_windows", "--exact", "--ignored"])
+        .spawn();
+    let windows = Other(windows.unwrap());
+    let ours = |dock: &Dock| {
+        let mut all = dock.items.iter();
+        let own = all.find(|own| own.windows().iter().any(|own| own.title == "One"));
+        own.filter(|own| own.windows().len() == 2).cloned()
+    };
+    let item = until("its app is in the Dock", || with(|dock| ours(dock)));
+    let key = item.key();
+    let find = |title: &str| {
+        let mut all = item.windows().iter();
+        all.find(|own| own.title == title).unwrap().hwnd
+    };
+    let (one, two) = (find("One"), find("Two"));
+    println!("shown {}", with(|dock| dock.items.len()));
+
+    // A window goes into the Dock and comes back.
+    let tile = Key::Window(one);
+    wait("the frame is known", |dock| dock.frames.contains_key(&one));
+    unsafe {
+        let _ = ShowWindowAsync(HWND(one as *mut _), SW_MINIMIZE);
+    }
+    wait("it is on the shelf", |dock| dock.shelf.0 == [one]);
+    wait("it has landed", |dock| dock.air.borrow().flights.is_empty());
+    wait("it has a place", |dock| {
+        dock.air.borrow().places.contains_key(&one)
+    });
+    println!("genie {}", with(|dock| dock.air.borrow().genie.is_some()));
+    thread::sleep(Duration::from_millis(600));
+    click(place(&tile));
+    until("it is back", || (!is_minimised(one)).then_some(()));
+    wait("the shelf is empty", |dock| {
+        dock.shelf.0.is_empty() && dock.air.borrow().flights.is_empty()
+    });
+
+    // Its app only brings back what is minimised when nothing else is there.
+    for own in [one, two] {
+        unsafe {
+            let _ = ShowWindowAsync(HWND(own as *mut _), SW_MINIMIZE);
+        }
+    }
+    wait("both are on the shelf", |dock| dock.shelf.0.len() == 2);
+    wait("both have landed", |dock| {
+        dock.air.borrow().flights.is_empty()
+    });
+    thread::sleep(Duration::from_millis(600));
+    click(place(&key));
+    until("one of them is back", || {
+        (is_minimised(one) != is_minimised(two)).then_some(())
+    });
+    wait("one is on the shelf", |dock| dock.shelf.0.len() == 1);
+
+    // A menu, and the one beside it.
+    let to = place(&key);
+    mouse(WM_RBUTTONDOWN, to);
+    mouse(WM_RBUTTONUP, to);
+    assert!(with(|dock| dock.menu_is_open()));
+    let options = in_menu("Options");
+    mouse(WM_MOUSEMOVE, options);
+    let keep = in_menu("Keep in Dock");
+    mouse(WM_MOUSEMOVE, keep);
+    click(keep);
+    wait("the menu is gone", |dock| !dock.menu_is_open());
+    let pins = || kept(&folder)["apps"].as_array().map_or(0, Vec::len);
+    until("it is pinned", || (pins() == 4).then_some(()));
+    wait("the menu is hidden", |dock| unsafe {
+        !IsWindowVisible(dock.menu.hwnd).as_bool()
+    });
+
+    // Another click outside only closes it.
+    mouse(WM_RBUTTONDOWN, place(&Key::Trash));
+    mouse(WM_RBUTTONUP, place(&Key::Trash));
+    in_menu("Empty Trash");
+    click((10, 300));
+    assert!(!with(|dock| dock.menu_is_open()));
+
+    // Icons can be sorted and taken out.
+    let order = || with(|dock| dock.items.iter().map(Item::key).collect::<Vec<_>>());
+    let before = order();
+    println!("{before:?}");
+    let (from, to) = (place(&before[1]), place(&before[3]));
+    mouse(WM_LBUTTONDOWN, from);
+    mouse(WM_MOUSEMOVE, (from.0 + 20, from.1));
+    mouse(WM_MOUSEMOVE, (to.0 + 20, to.1));
+    thread::sleep(Duration::from_millis(500));
+    mouse(WM_LBUTTONUP, (to.0 + 20, to.1));
+    let after = order();
+    let mut sorted = before.clone();
+    let own = sorted.remove(1);
+    sorted.insert(3, own);
+    assert_eq!(after, sorted);
+    thread::sleep(Duration::from_millis(400));
+    let from = place(&after[1]);
+    mouse(WM_LBUTTONDOWN, from);
+    mouse(WM_MOUSEMOVE, (from.0, from.1 - 60));
+    mouse(WM_MOUSEMOVE, (from.0, from.1 - 400));
+    mouse(WM_LBUTTONUP, (from.0, from.1 - 400));
+    until("it is taken out", || (pins() == 3).then_some(()));
+    assert!(!order().contains(&after[1]));
+    thread::sleep(Duration::from_millis(600));
+
+    // The line makes it all larger.
+    let from = place(&Key::Line);
+    mouse(WM_LBUTTONDOWN, from);
+    mouse(WM_MOUSEMOVE, (from.0, from.1 - 25));
+    mouse(WM_LBUTTONUP, (from.0, from.1 - 25));
+    assert_eq!(kept(&folder)["size"], 80.);
+    wait("icons are drawn again", |dock| {
+        let style = dock.style();
+        dock.icons.values().all(|own| {
+            let drawn = own.drawn.as_ref();
+            own.asked == style && drawn.is_some_and(|own| own.1.width() == style.small)
+        })
+    });
+
+    // It hides, and comes when the pointer is at the edge.
+    let own = place(&Key::Line);
+    mouse(WM_RBUTTONDOWN, own);
+    mouse(WM_RBUTTONUP, own);
+    let row = in_menu("Turn Hiding On");
+    mouse(WM_MOUSEMOVE, row);
+    click(row);
+    let high = || unsafe {
+        let mut own = RECT::default();
+        GetWindowRect(input()?, &mut own).ok()?;
+        Some(own.bottom - own.top)
+    };
+    until("it hides", || (high()? <= 2).then_some(()));
+    let bottom = with(|dock| dock.screen.whole.bottom);
+    mouse(WM_MOUSEMOVE, (from.0, bottom - 1));
+    until("it comes", || (high()? > 60).then_some(()));
+    unsafe {
+        PostMessageW(input(), WM_MOUSELEAVE, WPARAM(0), LPARAM(0)).unwrap();
+    }
+    until("it leaves", || (high()? <= 2).then_some(()));
+
+    // Everything of Windows comes back in the end.
+    drop(windows);
+    wait("they are out of the Dock", |dock| dock.shelf.0.is_empty());
+    println!("drove it all");
+}
+
+#[test]
+#[ignore = "for the test below"]
+fn two_windows() {
+    unsafe extern "system" fn act(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap().into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(act),
+            hInstance: instance,
+            lpszClassName: w!("GlassShell.TestWindow"),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        for (title, x) in [(w!("One"), 100), (w!("Two"), 700)] {
+            let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+            let (kind, own) = (class.lpszClassName, Some(instance));
+            let none = WINDOW_EX_STYLE(0);
+            CreateWindowExW(none, kind, title, style, x, 100, 500, 400, None, None, own, None)
+                .unwrap();
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[test]
+#[ignore = "for the test below"]
+fn child() {
+    let driver = thread::spawn(|| {
+        let done = std::panic::catch_unwind(drive);
+        unsafe {
+            let bar = FindWindowW(w!("GlassShell.Bar"), None).unwrap();
+            PostMessageW(Some(bar), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        done
+    });
+    desktop::run(false, false, false, false, false, true).unwrap();
+    driver.join().unwrap().unwrap();
+    assert!(input().is_none(), "its windows are gone");
+}
+
+#[test]
+#[ignore = "runs the app on a hidden desktop for some seconds"]
+fn a_hand_works_the_dock() {
+    let folder = tempfile::tempdir().unwrap();
+    let own = folder.path().join("Glass Shell");
+    std::fs::create_dir(&own).unwrap();
+    let app = |name: &str| {
+        let path = format!(r"C:\Windows\System32\{name}.exe");
+        serde_json::json!({
+            "key": path.to_lowercase(), "name": name, "path": path, "program": path,
+        })
+    };
+    let settings = serde_json::json!({
+        "hide_windows_taskbar": false,
+        "apps": [app("notepad"), app("mspaint"), app("charmap")],
+    });
+    std::fs::write(own.join("dock.json"), settings.to_string()).unwrap();
+    let log = std::env::current_dir().unwrap().join("target/dock-live.txt");
+    let command = format!(
+        r#"cmd /c ""{}" dock::live::child --exact --ignored --nocapture > "{}" 2>&1""#,
+        std::env::current_exe().unwrap().display(),
+        log.display(),
+    );
+    let mut command: Vec<u16> = command.encode_utf16().chain([0]).collect();
+    let mut code = u32::MAX;
+    unsafe {
+        std::env::set_var("LOCALAPPDATA", folder.path());
+        let name = HSTRING::from("GlassDockTest");
+        let desktop = CreateDesktopW(PCWSTR(name.as_ptr()), 0, 0, 0, 0x1000_0000, 0);
+        assert_ne!(desktop, 0);
+        let start = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(name.as_ptr().cast_mut()),
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        let line = Some(PWSTR(command.as_mut_ptr()));
+        let how = PROCESS_CREATION_FLAGS(0x0800_0000);
+        CreateProcessW(
+            None, line, None, None, false, how, None, None, &start, &mut process,
+        )
+        .unwrap();
+        if WaitForSingleObject(process.hProcess, 90_000) == WAIT_OBJECT_0 {
+            GetExitCodeProcess(process.hProcess, &mut code).unwrap();
+        } else {
+            let _ = TerminateProcess(process.hProcess, 1);
+        }
+        let _ = CloseHandle(process.hProcess);
+        let _ = CloseHandle(process.hThread);
+        CloseDesktop(desktop);
+    }
+    let log = std::fs::read_to_string(log).unwrap_or_default();
+    println!("{log}");
+    assert_eq!(code, 0, "{log}");
+}

@@ -72,6 +72,13 @@
       <stop offset="100%" stop-color="#b8b8b8"/>
     </linearGradient>
 
+    <filter id="deeper" color-interpolation-filters="sRGB">
+      <feComponentTransfer>
+        <feFuncR type="gamma" exponent="1.7"/>
+        <feFuncG type="gamma" exponent="1.7"/>
+        <feFuncB type="gamma" exponent="1.7"/>
+      </feComponentTransfer>
+    </filter>
     <filter id="softBlur" x="-15%" y="-15%" width="130%" height="130%">
       <feGaussianBlur stdDeviation="20"/>
     </filter>
@@ -86,7 +93,7 @@
   <path d="M 76 114 C 76 86 118 70 184 70 L 840 70 C 906 70 948 86 948 114" fill="none" stroke="#161616" stroke-width="6" stroke-opacity="0.56"/>
 
   <!-- Light high-contrast crumpled paper sticking out -->
-  <g clip-path="url(#paperClip)">
+  <g clip-path="url(#paperClip)" filter="url(#deeper)">
     <path d="M 76 142 C 78 96 122 72 198 68 L 302 72 L 382 92 L 404 174 L 84 174 Z" fill="url(#p1Dome)"/>
     <path d="M 168 14 C 194 2 290 0 364 10 L 404 174 L 324 174 L 296 88 C 244 68 192 40 168 14 Z" fill="url(#p1Curl)"/>
     <path d="M 176 10 C 228 22 294 22 356 10 L 336 34 C 282 38 224 32 176 10 Z" fill="#464646" opacity="0.74"/>

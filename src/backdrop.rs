@@ -391,6 +391,12 @@ impl BackdropEngine {
         ctrl.hidden.extend(hidden.iter().map(|h| h.0 as usize));
     }
 
+    /// Windows that are not read either.
+    pub fn hide_also(&self, hidden: &[HWND]) {
+        let mut ctrl = self.sync.0.lock().unwrap();
+        ctrl.hidden.extend(hidden.iter().map(|h| h.0 as usize));
+    }
+
     /// At which edge of the screen panels begin.
     pub fn begin_at(&self, bottom: bool) {
         self.sync.0.lock().unwrap().bottom = bottom;
@@ -399,18 +405,11 @@ impl BackdropEngine {
     /// Synchronously capture `rect` right now so frame 0 has the exact live backdrop. Of a tall
     /// one this is the part at the edge of the screen, and the rest follows with the next frames.
     /// `keep_polling` controls whether periodic background refresh stays active afterward.
-    pub fn capture_now(
-        &self,
-        rect: CaptureRect,
-        hidden: &[HWND],
-        keep_polling: bool,
-    ) -> Result<u64> {
+    pub fn capture_now(&self, rect: CaptureRect, keep_polling: bool) -> Result<u64> {
         ensure!(rect.w > 0 && rect.h > 0, "capture rect must be non-empty");
         let (lock, wake_cv, done_cv) = &*self.sync;
         let mut ctrl = lock.lock().unwrap();
         ctrl.rect = rect;
-        ctrl.hidden.clear();
-        ctrl.hidden.extend(hidden.iter().map(|h| h.0 as usize));
         ctrl.active = keep_polling;
         ctrl.sync_req += 1;
         let target_req = ctrl.sync_req;

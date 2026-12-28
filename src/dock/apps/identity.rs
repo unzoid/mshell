@@ -144,8 +144,8 @@ pub(crate) struct RaisePlan {
 }
 
 /// Plans `bring_forward`. `windows` are the app's windows, the one used last first. When every
-/// window is minimised only the one used last is restored; otherwise every window comes forward in
-/// the order it had, and the one used last gets the focus.
+/// window is minimised only the one used last is restored; otherwise those that are not minimised
+/// come forward in the order they had, and the one used last gets the focus.
 pub(crate) fn raise_plan(windows: &[(isize, bool)]) -> Option<RaisePlan> {
     let &(first, _) = windows.first()?;
     if windows.iter().all(|(_, minimised)| *minimised) {
@@ -155,14 +155,14 @@ pub(crate) fn raise_plan(windows: &[(isize, bool)]) -> Option<RaisePlan> {
             focus: first,
         });
     }
+    let seen = windows.iter().filter(|(_, minimised)| !minimised);
+    let mut raise: Vec<_> = seen.map(|(hwnd, _)| *hwnd).collect();
+    let focus = raise[0];
+    raise.reverse();
     Some(RaisePlan {
-        restore: windows
-            .iter()
-            .filter(|(_, minimised)| *minimised)
-            .map(|(hwnd, _)| *hwnd)
-            .collect(),
-        raise: windows.iter().rev().map(|(hwnd, _)| *hwnd).collect(),
-        focus: first,
+        restore: Vec::new(),
+        raise,
+        focus,
     })
 }
 
@@ -613,13 +613,13 @@ mod tests {
     }
 
     #[test]
-    fn raising_all_windows_keeps_their_old_order() {
-        let plan = raise_plan(&[(1, false), (2, true), (3, false)]).unwrap();
+    fn windows_come_forward_in_their_order_and_minimised_ones_stay() {
+        let plan = raise_plan(&[(2, true), (1, false), (3, false)]).unwrap();
         assert_eq!(
             plan,
             RaisePlan {
-                restore: vec![2],
-                raise: vec![3, 2, 1],
+                restore: vec![],
+                raise: vec![3, 1],
                 focus: 1,
             }
         );

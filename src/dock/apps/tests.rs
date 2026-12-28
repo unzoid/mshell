@@ -93,7 +93,7 @@ fn describe_path(path: Option<&std::path::Path>) -> String {
 
 #[test]
 fn watcher_gathers_a_snapshot_and_stops() {
-    let watcher = Watcher::new(windows::Win32::Foundation::HWND::default(), 0);
+    let watcher = Watcher::new(windows::Win32::Foundation::HWND::default(), 0, 0);
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut first = None;
     while Instant::now() < deadline {

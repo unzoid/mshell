@@ -59,6 +59,8 @@ pub struct StageConfig {
     pub topmost: bool,
     /// Initial display scale factor.
     pub scale: f32,
+    /// Also opens the windows of the Dock.
+    pub dock: bool,
 }
 
 /// Live interactive slider or switch rendered directly on GPU inside the stage.
@@ -1384,6 +1386,7 @@ pub struct Stage {
     below: Rc<StageBelow>,
     quit_hooks: Rc<RefCell<Vec<QuitHook>>>,
     reserved_spotlight: Rc<RefCell<Option<ReservedSpotlightWindow>>>,
+    reserved_dock: Rc<RefCell<Option<crate::dock::Overlays>>>,
 }
 
 /// Start the GPUI Windows application (`QuitMode::Explicit`, native 480 Hz
@@ -1613,6 +1616,12 @@ async fn init_stage(cx: &mut AsyncApp, config: StageConfig) -> Result<Stage> {
         let _ = ShowWindow(spot_hwnd, SW_HIDE);
     }
 
+    let dock = if config.dock {
+        Some(crate::dock::overlays(cx).await?)
+    } else {
+        None
+    };
+
     Ok(Stage {
         app: cx.clone(),
         window,
@@ -1625,6 +1634,7 @@ async fn init_stage(cx: &mut AsyncApp, config: StageConfig) -> Result<Stage> {
             hwnd: spot_hwnd,
             below: spot_below,
         }))),
+        reserved_dock: Rc::new(RefCell::new(dock)),
     })
 }
 
@@ -1637,6 +1647,14 @@ impl Stage {
     /// Take the pre-opened hidden Spotlight GPUI window handle + HWND once.
     pub(crate) fn take_spotlight_window(&self) -> Option<ReservedSpotlightWindow> {
         self.reserved_spotlight.borrow_mut().take()
+    }
+
+    /// The windows of the Dock, once, if there is one.
+    pub(crate) fn take_dock(&self) -> Option<crate::dock::Overlays> {
+        let own = self.reserved_dock.borrow_mut().take()?;
+        let quits = own.clone();
+        self.on_quit(move |cx| quits.cleanup(cx));
+        Some(own)
     }
 
     /// Register a teardown hook invoked during `cx.on_app_quit` before COM/D3D11 shutdown.

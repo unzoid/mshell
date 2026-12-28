@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- On the bright half the features are holes. -->
+    <mask id="holes" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#ffffff"/>
+      <rect x="686" y="321" width="38" height="96" rx="19" ry="19" fill="#000000"/>
+      <path d="M 222 682 C 340 814 660 814 778 682" fill="none" stroke="#000000" stroke-width="36" stroke-linecap="round"/>
+    </mask>
+    <mask id="beside" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="#ffffff"/>
+      <path d="M 608 78 L 742 78 C 864 78 942 154 942 274 L 942 750 C 942 870 864 946 742 946 L 618 946 C 570 946 550 916 540 858 C 527 778 521 686 520 592 C 520 584 514 580 506 580 L 456 580 C 424 580 413 564 418 532 C 432 414 456 284 496 166 C 516 108 550 78 608 78 Z" fill="#000000"/>
+    </mask>
+  </defs>
+  <path d="M 608 78 L 742 78 C 864 78 942 154 942 274 L 942 750 C 942 870 864 946 742 946 L 618 946 C 570 946 550 916 540 858 C 527 778 521 686 520 592 C 520 584 514 580 506 580 L 456 580 C 424 580 413 564 418 532 C 432 414 456 284 496 166 C 516 108 550 78 608 78 Z" fill="#ffffff" mask="url(#holes)"/>
+  <g mask="url(#beside)">
+    <rect x="270" y="321" width="38" height="96" rx="19" ry="19" fill="#ffffff"/>
+    <path d="M 222 682 C 340 814 660 814 778 682" fill="none" stroke="#ffffff" stroke-width="36" stroke-linecap="round"/>
+  </g>
+</svg>

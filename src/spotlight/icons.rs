@@ -1052,7 +1052,12 @@ fn is_shell_uri(target: &str) -> bool {
 
 /// Extracts a real Windows icon for `.exe`, `.lnk`, or `shell:AppsFolder\<AUMID>`.
 fn extract_app_icon(target: &str) -> Option<Pixmap> {
-    if let Some(pm) = shell_item_image(target, true) {
+    app_icon(target, 80)
+}
+
+/// The same, from a picture that is at least `side` pixels large if there is one.
+pub(crate) fn app_icon(target: &str, side: i32) -> Option<Pixmap> {
+    if let Some(pm) = shell_item_image(target, true, side) {
         return Some(pm);
     }
     if !is_shell_uri(target) {
@@ -1069,7 +1074,7 @@ fn extract_app_icon(target: &str) -> Option<Pixmap> {
 /// Extracts a real aspect-correct Windows Shell thumbnail (or shell icon fallback).
 fn extract_file_thumb(path: &Path) -> Option<Pixmap> {
     let target = path.to_string_lossy();
-    if let Some(pm) = shell_item_image(&target, false) {
+    if let Some(pm) = shell_item_image(&target, false, 136) {
         return Some(pm);
     }
     let is_dir = path.is_dir();
@@ -1096,7 +1101,7 @@ fn extract_file_type_icon(ext: &str, is_dir: bool) -> Option<Pixmap> {
     }
 }
 
-fn shell_item_image(target: &str, icon_only: bool) -> Option<Pixmap> {
+fn shell_item_image(target: &str, icon_only: bool, side: i32) -> Option<Pixmap> {
     let parsing_name = if is_shell_uri(target) {
         HSTRING::from(target)
     } else {
@@ -1105,7 +1110,6 @@ fn shell_item_image(target: &str, icon_only: bool) -> Option<Pixmap> {
     };
     let item: IShellItemImageFactory =
         unsafe { SHCreateItemFromParsingName(PCWSTR(parsing_name.as_ptr()), None).ok()? };
-    let side = if icon_only { 80 } else { 136 };
     let flags = if icon_only {
         SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK
     } else {

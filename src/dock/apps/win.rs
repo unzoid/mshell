@@ -54,7 +54,7 @@ impl Drop for Com {
 }
 
 /// The program behind a process, if it can be read.
-pub(crate) fn process_exe(pid: u32) -> Option<PathBuf> {
+pub fn process_exe(pid: u32) -> Option<PathBuf> {
     if pid == 0 {
         return None;
     }

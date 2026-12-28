@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetForegroundWindow, HWND_TOP, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible, SW_FORCEMINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
 
 use super::identity::raise_plan;
 use super::win::{is_exe, process_exe, window_class, window_pid};
@@ -140,10 +141,10 @@ pub fn open_bin() {
     });
 }
 
-/// Empties the Recycle Bin without asking.
+/// Empties the Recycle Bin once the user agrees, which Windows asks for itself.
 pub fn empty_bin() {
     spawn("dock-empty-bin", || {
-        let _ = win_ops::empty_recycle_bin();
+        let _ = unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), 0) };
     });
 }
 

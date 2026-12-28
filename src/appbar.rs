@@ -9,8 +9,15 @@ use windows::Win32::{
 // Keep Explorer's callbacks outside the block reserved for shell commands.
 pub(crate) const NOTIFY: u32 = WM_APP + 0x100;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+}
+
 pub struct Reservation {
     hwnd: HWND,
+    edge: Edge,
     bounds: Option<RECT>,
 }
 
@@ -25,7 +32,7 @@ fn data(hwnd: HWND) -> APPBARDATA {
 }
 
 impl Reservation {
-    pub fn register(hwnd: HWND) -> Result<Self> {
+    pub fn register(hwnd: HWND, edge: Edge) -> Result<Self> {
         unsafe {
             ensure!(
                 SHAppBarMessage(ABM_NEW, &mut data(hwnd)) != 0,
@@ -33,7 +40,11 @@ impl Reservation {
             );
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
         }
-        Ok(Self { hwnd, bounds: None })
+        Ok(Self {
+            hwnd,
+            edge,
+            bounds: None,
+        })
     }
 
     pub fn place(&mut self, height: i32) -> Result<RECT> {
@@ -41,11 +52,19 @@ impl Reservation {
         unsafe {
             d.rc.right = GetSystemMetrics(SM_CXSCREEN);
             d.rc.bottom = height;
+            if self.edge == Edge::Bottom {
+                d.uEdge = ABE_BOTTOM;
+                d.rc.bottom = GetSystemMetrics(SM_CYSCREEN);
+                d.rc.top = d.rc.bottom - height;
+            }
             ensure!(
                 SHAppBarMessage(ABM_QUERYPOS, &mut d) != 0,
                 "appbar query failed"
             );
-            d.rc.bottom = d.rc.top + height;
+            match self.edge {
+                Edge::Top => d.rc.bottom = d.rc.top + height,
+                Edge::Bottom => d.rc.top = d.rc.bottom - height,
+            }
             if self.bounds != Some(d.rc) {
                 ensure!(
                     SHAppBarMessage(ABM_SETPOS, &mut d) != 0,

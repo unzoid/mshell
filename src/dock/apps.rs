@@ -18,18 +18,13 @@ mod win;
 #[cfg(test)]
 mod tests;
 
-// Nothing in the binary calls these yet; the Dock UI will.
-#[allow(unused_imports)]
 pub use actions::{
     bin_files, bring_forward, empty_bin, force_quit, hide, open, open_bin, open_new_window,
     open_with, quit, reveal, show,
 };
-#[allow(unused_imports)]
-pub use count::count;
-#[allow(unused_imports)]
 pub use pinned::{opens_at_login, pinned, set_opens_at_login};
-#[allow(unused_imports)]
 pub use watcher::Watcher;
+pub use win::process_exe;
 
 /// The same app always has the same key: its app user model id, or else the path of its program,
 /// in lower case.

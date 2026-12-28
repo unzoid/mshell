@@ -27,6 +27,9 @@ pub const NAME_LEAVES: Duration = Duration::from_millis(300);
 /// The dot of an app that has started.
 pub const DOT: Duration = Duration::from_millis(500);
 
+/// The whole Dock leaves the screen or comes back. This one was not measured.
+pub const HIDES: Duration = Duration::from_millis(300);
+
 /// How dark an icon gets below a finger, which it does at once.
 pub const PRESSED: f64 = 0.53;
 

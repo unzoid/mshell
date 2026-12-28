@@ -1,9 +1,9 @@
 use crate::{
-    appbar::{self, Reservation},
+    appbar::{self, Edge, Reservation},
     backdrop::{BackdropEngine, CaptureRect},
     composition::{Display, Layer},
     controls::{Shape, Status, Widget},
-    live,
+    dock, live,
     menu::*,
     motion,
     overlay::{FrameSource, StaticBackdrop},
@@ -110,6 +110,7 @@ fn shutdown_runtime() {
     let Some(mut rt) = rt else {
         return;
     };
+    dock::close();
     let hwnd = rt.shell.hwnd;
     let scene_hwnd = rt.scene.as_ref().map(|s| s.0);
     let hotkey_registered = rt.hotkey_registered;
@@ -278,6 +279,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             } else {
                                 rt.shell.stage.backdrop_changed();
                             }
+                            dock::backdrop_changed();
                         }
                         MORPH_DONE => {
                             if rt.shell.state.open.is_some() {
@@ -404,7 +406,7 @@ enum Host {
         backdrop: Arc<StaticBackdrop>,
     },
     Desktop {
-        backdrop: Option<BackdropEngine>,
+        backdrop: Option<Rc<BackdropEngine>>,
     },
 }
 
@@ -541,7 +543,7 @@ impl Shell {
             hwnd,
             verify,
             reservation: if reserve {
-                Some(Reservation::register(hwnd)?)
+                Some(Reservation::register(hwnd, Edge::Top)?)
             } else {
                 None
             },
@@ -599,6 +601,7 @@ impl Shell {
             });
             *backdrop = BackdropEngine::spawn(wakeup)
                 .inspect_err(|e| eprintln!("Live refraction is unavailable: {e}"))
+                .map(Rc::new)
                 .ok();
             if let Some(engine) = backdrop.as_ref() {
                 engine.set_hidden(&hidden);
@@ -681,8 +684,7 @@ impl Shell {
                         w: anchor.width as u32,
                         h: anchor.height as u32,
                     };
-                    let hidden = self.hidden_hwnds();
-                    let _ = engine.capture_now(rect, &hidden, poll);
+                    let _ = engine.capture_now(rect, poll);
                 }
             }
         }
@@ -1252,8 +1254,7 @@ impl Shell {
                             w: w as u32,
                             h: h as u32,
                         };
-                        let hidden = self.hidden_hwnds();
-                        let _ = engine.capture_now(rect, &hidden, change.is_none());
+                        let _ = engine.capture_now(rect, change.is_none());
                     }
                 }
             }
@@ -1823,7 +1824,9 @@ pub fn run(
     macbook: bool,
     reserve: bool,
     open_spotlight: bool,
+    with_dock: bool,
 ) -> Result<()> {
+    let with_dock = with_dock && !demo;
     let preview = demo && !verify;
     unsafe {
         if preview && let Ok(other) = FindWindowW(PREVIEW, PREVIEW_TITLE) {
@@ -1886,6 +1889,7 @@ pub fn run(
             StageConfig {
                 topmost: !preview,
                 scale,
+                dock: with_dock,
             },
             move |stage| {
                 // Initialize WinRT & DispatcherQueue after GPUI's OleInitialize so
@@ -1949,6 +1953,7 @@ pub fn run(
                     (create(CLASS, 1)?, init_width, None)
                 };
 
+                let reserved_dock = stage.take_dock();
                 let shell = Shell::new(
                     hwnd,
                     width,
@@ -2036,6 +2041,10 @@ pub fn run(
                     display_refresh_hz()
                 );
 
+                let engine = match &shell.host {
+                    Host::Desktop { backdrop } => backdrop.clone(),
+                    Host::Preview { .. } => None,
+                };
                 RUNTIME.with(|cell| {
                     *cell.borrow_mut() = Some(AppRuntime {
                         shell,
@@ -2050,6 +2059,18 @@ pub fn run(
                         ro_init,
                     });
                 });
+
+                if let Some(overlays) = reserved_dock {
+                    let config = dock::Config {
+                        engine,
+                        reserve,
+                        bar: (hwnd, DISMISS),
+                    };
+                    // The menu bar is of use without it.
+                    if let Err(error) = dock::open(overlays, config) {
+                        eprintln!("The Dock is unavailable: {error}");
+                    }
+                }
 
                 if open_spotlight && !verify {
                     let _ = PostMessageW(Some(hwnd), SPOTLIGHT_OPEN_INITIAL, WPARAM(0), LPARAM(0));

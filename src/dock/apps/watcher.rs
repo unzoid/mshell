@@ -2,9 +2,8 @@
 //! every two seconds, and wakes the UI window as soon as a window opens, closes, moves to the
 //! front, is minimised, renamed, cloaked or shown.
 
-use std::collections::VecDeque;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -19,13 +18,13 @@ use windows::Win32::UI::Shell::{
     SHChangeNotifyEntry, SHChangeNotifyRegister, SHQUERYRBINFO, SHQueryRecycleBinW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow,
+    CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow,
     DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GetAncestor,
-    GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PostMessageW, RegisterClassW,
-    RegisterShellHookWindow, SetTimer, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_NCCREATE, WM_TIMER, WNDCLASSW,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GetAncestor,
+    GetMessageW, KillTimer, MSG, PostMessageW, RegisterClassW,
+    RegisterShellHookWindow, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER, WNDCLASSW,
     WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -58,79 +57,33 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static BIN_DIRTY: AtomicBool = AtomicBool::new(false);
 
-type AttentionCallback = Box<dyn Fn(isize) + Send>;
-
-/// What the shell hook and the callbacks share with the UI.
-struct AttentionShared {
-    /// The UI window that gets the attention message.
-    hwnd: isize,
-    /// Zero when the UI does not want a message.
-    message: AtomicU32,
-    pending: Mutex<VecDeque<isize>>,
-    callbacks: Mutex<Vec<AttentionCallback>>,
-}
-
-impl AttentionShared {
-    fn raise(&self, target: isize) {
-        if target == 0 {
-            return;
-        }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if !pending.contains(&target) {
-            if pending.len() >= 32 {
-                pending.pop_front();
-            }
-            pending.push_back(target);
-        }
-        drop(pending);
-        let message = self.message.load(Ordering::Relaxed);
-        if message != 0 && self.hwnd != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(self.hwnd as *mut _)),
-                    message,
-                    WPARAM(target as usize),
-                    LPARAM(0),
-                );
-            }
-        }
-        let callbacks = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
-        for callback in callbacks.iter() {
-            callback(target);
-        }
-    }
+thread_local! {
+    /// The UI window, and the message that tells it of a window that asks for attention.
+    static CALLS: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
 }
 
 /// Keeps a Snapshot up to date on a thread of its own.
 ///
 /// `hwnd` gets `message` with wParam zero each time the Snapshot changes. The window is never
-/// touched from the watcher thread except by that message and, once [`Watcher::attention`] is set,
-/// by the attention message, whose wParam is the window that asks for attention.
+/// touched from the watcher thread except by that message and by `calls`, whose wParam is a window
+/// that asks for attention.
 pub struct Watcher {
     hidden: Arc<AtomicIsize>,
     snapshot: Arc<Mutex<Option<Snapshot>>>,
-    attention: Arc<AttentionShared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Watcher {
-    pub fn new(hwnd: HWND, message: u32) -> Self {
+    pub fn new(hwnd: HWND, message: u32, calls: u32) -> Self {
         let ui = hwnd.0 as isize;
         let hidden = Arc::new(AtomicIsize::new(0));
         let snapshot = Arc::new(Mutex::new(None));
-        let attention = Arc::new(AttentionShared {
-            hwnd: ui,
-            message: AtomicU32::new(0),
-            pending: Mutex::new(VecDeque::new()),
-            callbacks: Mutex::new(Vec::new()),
-        });
         let (ready_tx, ready_rx) = mpsc::channel::<isize>();
         let thread = {
             let snapshot = snapshot.clone();
-            let attention = attention.clone();
             std::thread::Builder::new()
                 .name("dock-apps".into())
-                .spawn(move || run_thread(ui, message, snapshot, attention, ready_tx))
+                .spawn(move || run_thread(ui, message, calls, snapshot, ready_tx))
                 .ok()
         };
         let first = if thread.is_some() {
@@ -142,7 +95,6 @@ impl Watcher {
         Self {
             hidden,
             snapshot,
-            attention,
             thread,
         }
     }
@@ -169,34 +121,6 @@ impl Watcher {
             .unwrap_or_else(|e| e.into_inner())
             .take()
     }
-
-    /// Makes a window that asks for attention post `message` to the window given to [`Watcher::new`],
-    /// with the window that asks as wParam. Zero turns the message off; callbacks still run.
-    ///
-    /// The shell hook that feeds this is registered on the watcher's own hidden window, so the UI
-    /// window needs no shell hook of its own and no window procedure of ours.
-    pub fn attention(&self, message: u32) {
-        self.attention.message.store(message, Ordering::Relaxed);
-    }
-
-    /// Calls `callback` with the window that asks for attention. It runs on the watcher thread, so
-    /// keep it short and do not call back into the Watcher from it.
-    pub fn on_attention(&self, callback: impl Fn(isize) + Send + 'static) {
-        self.attention
-            .callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Box::new(callback));
-    }
-
-    /// The oldest window that asked for attention since the last call.
-    pub fn take_attention(&self) -> Option<isize> {
-        self.attention
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-    }
 }
 
 impl Drop for Watcher {
@@ -222,8 +146,8 @@ impl Drop for Watcher {
 fn run_thread(
     ui: isize,
     message: u32,
+    calls: u32,
     snapshot: Arc<Mutex<Option<Snapshot>>>,
-    attention: Arc<AttentionShared>,
     ready: Sender<isize>,
 ) {
     let _com = Com::init();
@@ -232,8 +156,9 @@ fn run_thread(
     STOPPED.store(false, Ordering::SeqCst);
     BIN_DIRTY.store(false, Ordering::SeqCst);
     HOOK_WAKE.store(0, Ordering::SeqCst);
+    CALLS.set((ui, calls));
 
-    let Some(window) = create_hidden(&attention) else {
+    let Some(window) = create_hidden() else {
         let _ = ready.send(0);
         return;
     };
@@ -332,7 +257,7 @@ fn run_thread(
     HOOK_WAKE.store(0, Ordering::SeqCst);
 }
 
-fn create_hidden(attention: &Arc<AttentionShared>) -> Option<HWND> {
+fn create_hidden() -> Option<HWND> {
     let instance = unsafe { GetModuleHandleW(None).ok()? };
     let class = w!("GlassDockAppsWatcher");
     let window_class = WNDCLASSW {
@@ -356,7 +281,7 @@ fn create_hidden(attention: &Arc<AttentionShared>) -> Option<HWND> {
             None,
             None,
             Some(HINSTANCE(instance.0)),
-            Some(Arc::as_ptr(attention) as *const c_void),
+            None,
         )
         .ok()
     }
@@ -364,30 +289,23 @@ fn create_hidden(attention: &Arc<AttentionShared>) -> Option<HWND> {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_NCCREATE => {
-            let create = lparam.0 as *const CREATESTRUCTW;
-            if !create.is_null() {
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*create).lpCreateParams as isize);
-                }
-            }
-            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-        }
         WM_APP_ASK => ASKED.store(true, Ordering::SeqCst),
         WM_APP_STOP => STOPPED.store(true, Ordering::SeqCst),
         WM_APP_EVENT | WM_TIMER => {}
         WM_BIN_CHANGED => BIN_DIRTY.store(true, Ordering::SeqCst),
-        HSHELL_FLASH => raise_attention(hwnd, wparam.0 as isize),
-        HSHELL_REDRAW if lparam.0 != 0 => raise_attention(hwnd, wparam.0 as isize),
+        HSHELL_FLASH => raise_attention(wparam),
+        HSHELL_REDRAW if lparam.0 != 0 => raise_attention(wparam),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
 }
 
-fn raise_attention(hwnd: HWND, target: isize) {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AttentionShared;
-    if !ptr.is_null() && target != 0 {
-        unsafe { (*ptr).raise(target) };
+fn raise_attention(window: WPARAM) {
+    let (ui, calls) = CALLS.get();
+    if window.0 != 0 && ui != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(ui as *mut _)), calls, window, LPARAM(0));
+        }
     }
 }
 

@@ -78,8 +78,13 @@ pub enum Kind {
     /// Its art is a rounded square, or else a picture with an outline of its own.
     App { squared: bool },
     Line,
-    /// A window that was minimised, how wide and high it was, and the icon of its app.
-    Window { size: (f64, f64), badge: Rc<Art> },
+    /// A window that was minimised, how wide and high it was, and the icon of its app. Nothing of
+    /// it is there while it still is on its way.
+    Window {
+        size: (f64, f64),
+        badge: Option<Rc<Art>>,
+        flies: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -144,6 +149,15 @@ struct Label {
     wide: f64,
 }
 
+/// Where things ended up, in points of the window.
+pub struct Laid {
+    pub platter: Rect,
+    /// The top of the highest icon that is magnified.
+    pub top: f64,
+    /// The pictures of windows, and how much of each is seen.
+    pub windows: Vec<(isize, Rect, f64)>,
+}
+
 pub struct DockView {
     below: Option<Rc<StageBelow>>,
     /// Something to lie on, where there is no desktop.
@@ -160,7 +174,13 @@ pub struct DockView {
     hot: Option<Key>,
     pressed: Option<Key>,
     quiet: bool,
+    /// How much of the Dock is out of the screen.
+    away: Way,
+    /// What the pointer carries, so that only its room is left.
+    carried: Option<Key>,
     laid: Row,
+    /// Hears where everything is, with every frame.
+    pub hears: Option<Rc<dyn Fn(&Laid)>>,
 }
 
 impl DockView {
@@ -196,7 +216,10 @@ impl DockView {
             hot: None,
             pressed: None,
             quiet: false,
+            away: Way::at(0.),
+            carried: None,
             laid: Row::default(),
+            hears: None,
         }
     }
 
@@ -271,7 +294,8 @@ impl DockView {
             self.lens.go(to, motion::magnifies(left), now);
         }
         self.pointer = x.or(self.pointer);
-        self.hot = x.and_then(|x| self.at(x, now)).map(|own| own.0);
+        let hot = x.and_then(|x| self.at(x, now)).map(|own| own.0);
+        self.hot = hot.filter(|own| *own != Key::Line);
         // A name is there at once. Between two things it is gone at once, and it only fades when
         // the pointer leaves.
         if self.hot.is_some() && !self.quiet {
@@ -287,8 +311,7 @@ impl DockView {
     pub fn at(&self, x: f64, now: Instant) -> Option<(Key, f64)> {
         let at = self.laid.at(x, &self.widths(now), self.metrics)?;
         let own = self.tiles.get(at)?;
-        (!matches!(own.face.kind, Kind::Line) && !own.leaves)
-            .then(|| (own.face.key.clone(), self.laid.places[at].middle))
+        (!own.leaves).then(|| (own.face.key.clone(), self.laid.places[at].middle))
     }
 
     /// The middle of something, and how large its icon is.
@@ -296,6 +319,21 @@ impl DockView {
         let at = self.tiles.iter().position(|own| own.face.key == *key)?;
         let own = self.laid.places.get(at)?;
         Some((own.middle, self.metrics.art() * own.scale))
+    }
+
+    /// The middle of something once nothing moves any more.
+    pub fn rests(&self, key: &Key, now: Instant) -> Option<f64> {
+        let row = geometry::row(&self.widths(now), self.metrics, None);
+        let at = self.tiles.iter().position(|own| own.face.key == *key)?;
+        row.places.get(at).map(|own| own.middle)
+    }
+
+    /// The window that was here is on its way to where it was before.
+    pub fn empty(&mut self, key: &Key) {
+        let own = self.tiles.iter_mut().find(|own| own.face.key == *key);
+        if let Some(Kind::Window { flies, .. }) = own.map(|own| &mut own.face.kind) {
+            *flies = true;
+        }
     }
 
     pub fn press(&mut self, key: Option<Key>) {
@@ -308,6 +346,15 @@ impl DockView {
         if quiet {
             self.label.seen = Way::at(0.);
         }
+    }
+
+    /// Out of the screen, or back.
+    pub fn set_away(&mut self, away: bool, now: Instant) {
+        self.away.go(f64::from(u8::from(away)), motion::HIDES, now);
+    }
+
+    pub fn carry(&mut self, key: Option<Key>) {
+        self.carried = key;
     }
 
     pub fn hop(&mut self, key: &Key, hops: Option<Hops>, now: Instant) {
@@ -330,7 +377,8 @@ impl DockView {
 
     /// Lets go of what has left, and returns whether something is still on its way.
     fn step(&mut self, now: Instant) -> bool {
-        let mut moves = self.lens.moves(now) || self.label.seen.moves(now);
+        let mut moves =
+            self.lens.moves(now) || self.label.seen.moves(now) || self.away.moves(now);
         self.tiles.retain_mut(|own| {
             if own.lands.is_some_and(|lands| now >= lands) {
                 (own.hops, own.lands) = (None, None);
@@ -356,8 +404,9 @@ impl DockView {
             .filter(|_| magnifies && strength > 0.)
             .map(|at| Lens { at, strength });
         self.laid = geometry::row(&widths, self.metrics, lens);
-        let (middle, bottom) = (view.0 / 2., view.1 - BELOW);
         let high = self.metrics.high();
+        let away = self.away.value(now) * (high + BELOW);
+        let (middle, bottom) = (view.0 / 2., view.1 - BELOW + away);
         let whole = |v: f64| (v * self.scale).round() / self.scale;
         let (left, right) = (
             whole(middle + self.laid.left),
@@ -372,11 +421,23 @@ impl DockView {
             scale: self.scale,
             now,
         };
+        let mut windows = Vec::new();
         for (own, at) in self.tiles.iter_mut().zip(&self.laid.places) {
             let pressed = self.pressed.as_ref() == Some(&own.face.key);
-            own.lay(*at, pressed, &on);
+            let carried = self.carried.as_ref() == Some(&own.face.key);
+            own.layers.all.set_hidden(carried);
+            windows.extend(own.lay(*at, pressed, &on));
         }
         self.lay_label(middle, place, now, window);
+        if let Some(hears) = &self.hears {
+            let all = self.laid.places.iter().map(|own| own.scale);
+            let icon = self.metrics.under() + self.metrics.art() * all.fold(1., f64::max);
+            hears(&Laid {
+                platter: place,
+                top: place.min_y().min(place.max_y() - icon),
+                windows,
+            });
+        }
     }
 
     fn lay_label(&mut self, middle: f64, platter: Rect, now: Instant, window: &mut Window) {
@@ -416,7 +477,7 @@ impl DockView {
         let material = glass::label(place, self.scale);
         label.bubble.set(
             (place, LABEL_HIGH / 2.),
-            (x, LABEL_TAIL),
+            Some((x, LABEL_TAIL)),
             material,
             self.scale,
         );
@@ -486,7 +547,13 @@ impl Tile {
         }
     }
 
-    fn lay(&mut self, at: geometry::Place, pressed: bool, on: &On) {
+    /// Returns where the picture of a window is, if it is one.
+    fn lay(
+        &mut self,
+        at: geometry::Place,
+        pressed: bool,
+        on: &On,
+    ) -> Option<(isize, Rect, f64)> {
         let (metrics, platter, now) = (on.metrics, on.platter, on.now);
         let x = on.middle + at.middle + self.slide.value(now);
         let layers = &mut self.layers;
@@ -500,7 +567,7 @@ impl Tile {
             );
             glass::lightens(&layers.art, 65.);
             layers.art.set_frame(place);
-            return;
+            return None;
         }
         let room = self.room.value(now);
         let seen = match self.leaves {
@@ -546,12 +613,15 @@ impl Tile {
                 placement: ShadowPlacement::Around,
             });
         }
-        if let Kind::Window { size, badge } = &self.face.kind {
-            let part = at.scale * room;
-            let fit = metrics.part(60.) * part / size.0.max(size.1);
+        let mut window = None;
+        if let Kind::Window { size, badge, flies } = &self.face.kind {
+            // What flies goes to where it will be, and not to how small it is right now.
+            let part = if *flies { at.scale } else { at.scale * room };
+            let fit = metrics.part(60.) * part / size.0.max(size.1).max(1.);
             let (w, h) = (size.0 * fit, size.1 * fit);
             let middle = floor - rest * at.scale / 2.;
-            layers.art.set_frame(rect(on.pixel(x - w / 2.), on.pixel(middle - h / 2.), w, h));
+            let place = rect(on.pixel(x - w / 2.), on.pixel(middle - h / 2.), w, h);
+            layers.art.set_frame(place);
             layers.art.set_background(Color::BLACK);
             layers
                 .art
@@ -559,14 +629,21 @@ impl Tile {
             // It has the lower right corner of the square that the window was fitted into.
             let small = metrics.part(19.5) * part;
             let corner = metrics.part(29.) * part;
-            layers.badge.set_hidden(false);
             layers
                 .badge
                 .set_frame(rect(x + corner - small, middle + corner - small, small, small));
-            layers.badge.set_contents(Contents::Image {
-                data: badge.small.clone(),
-                tint: None,
-            });
+            if let Some(badge) = badge {
+                layers.badge.set_contents(Contents::Image {
+                    data: badge.small.clone(),
+                    tint: None,
+                });
+            }
+            layers.art.set_hidden(*flies);
+            layers.badge.set_hidden(*flies);
+            layers.badge.set_opacity(seen);
+            if let Key::Window(hwnd) = self.face.key {
+                window = Some((hwnd, place, if *flies { 0. } else { seen }));
+            }
         }
         let dark = if pressed { motion::PRESSED } else { 0. };
         layers.shade.set_hidden(!pressed);
@@ -579,6 +656,7 @@ impl Tile {
         glass::lightens(&layers.dot, 124.);
         layers.dot.set_corner_radius(dot / 2.);
         layers.dot.set_frame(rect(x - dot / 2., y - dot / 2., dot, dot));
+        window
     }
 }
 
