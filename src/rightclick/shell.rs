@@ -160,6 +160,19 @@ fn bind_looks(
         };
     }
     if desktop {
+        // The others would take the icons from their places, and Windows doesn't offer them there.
+        menu.items.retain(|own| match own {
+            Item::Row { verb, .. } => {
+                !verb.starts_with("viewlogical")
+                    || matches!(
+                        verb.as_str(),
+                        "viewlogicaliconslarge"
+                            | "viewlogicaliconsmedium"
+                            | "viewlogicaliconssmall"
+                    )
+            }
+            Item::Line => true,
+        });
         // Only the view that Explorer itself shows has this row.
         menu.items.push(Item::Row {
             id: actions.len() as u32,
@@ -607,15 +620,7 @@ mod tests {
                 Item::Line => unreachable!(),
             })
             .collect();
-        assert_eq!(
-            state,
-            [
-                (0, true, true),
-                (1, true, false),
-                (2, true, true),
-                (3, true, true)
-            ]
-        );
+        assert_eq!(state, [(0, true, true), (2, true, true), (3, true, true)]);
         assert!(matches!(
             actions[..],
             [

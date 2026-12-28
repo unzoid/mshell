@@ -1,8 +1,8 @@
 //! Only a complete, ordinary mouse click in the same file list can be ours.
 use super::Click;
 
-pub(super) fn listen(shell: bool, ordinary: bool, covered: bool) -> bool {
-    shell && ordinary && !covered
+pub(super) fn listen(shell: bool, equal: bool, covered: bool) -> bool {
+    shell && equal && !covered
 }
 
 pub(super) struct Hit<'a> {
@@ -91,9 +91,9 @@ mod tests {
     const LIMIT: (u32, u32) = (4, 4);
 
     #[test]
-    fn only_a_foreground_shell_at_normal_integrity() {
+    fn only_a_foreground_shell_with_the_same_rights() {
         assert!(listen(true, true, false));
-        assert!(!listen(true, false, false), "elevated");
+        assert!(!listen(true, false, false), "other rights");
         assert!(!listen(true, true, true), "fullscreen Explorer");
         assert!(!listen(false, true, true), "game");
         assert!(!listen(false, true, false), "unfocused Explorer");

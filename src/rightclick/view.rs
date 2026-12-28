@@ -342,6 +342,70 @@ mod tests {
         Ok(())
     }
 
+    /// All that follows a click on the desktop until the menu is shown. Chooses nothing.
+    #[test]
+    #[ignore = "requires a piece of the desktop in sight"]
+    fn a_click_on_the_desktop_in_sight_gets_its_menu() -> Result<()> {
+        use windows::Win32::{
+            Foundation::POINT,
+            UI::{
+                HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+                WindowsAndMessaging::{
+                    FindWindowExW, GetShellWindow, GetSystemMetrics, GetWindowThreadProcessId,
+                    SM_CXSCREEN, SM_CYSCREEN,
+                },
+            },
+        };
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            windows::Win32::System::Ole::OleInitialize(None)?;
+            let top = GetShellWindow();
+            let view = FindWindowExW(Some(top), None, windows::core::w!("SHELLDLL_DefView"), None)?;
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let at = (0..w * h / 256)
+                .map(|i| POINT {
+                    x: i % (w / 16) * 16,
+                    y: i / (w / 16) * 16,
+                })
+                .find(|at| WindowFromPoint(*at) == view);
+            let at = at.ok_or_else(|| anyhow::anyhow!("the desktop is covered"))?;
+            let mut pid = 0;
+            GetWindowThreadProcessId(view, Some(&mut pid));
+            let click = Click {
+                root: top.0 as isize,
+                view: view.0 as isize,
+                target: view.0 as isize,
+                pid,
+                desktop: true,
+                x: at.x,
+                y: at.y,
+            };
+            let start = Instant::now();
+            let (mut native, menu) = super::super::shell::Native::query(live(click)?)?;
+            println!(
+                "{at:?}, {} rows after {:?}",
+                menu.items.len(),
+                start.elapsed()
+            );
+            let first = menu.items.iter().find_map(|own| match own {
+                super::super::Item::Row { id, verb, .. } if verb == "view" => Some(*id),
+                _ => None,
+            });
+            for item in native.open(first.unwrap())?.items {
+                if let super::super::Item::Row {
+                    label,
+                    enabled,
+                    checked,
+                    ..
+                } = item
+                {
+                    println!("  {label} enabled {enabled} checked {checked}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn retries_the_hit_item_before_using_a_selection() {
         let mut states = [(false, 1), (true, 0), (true, 2)].into_iter();

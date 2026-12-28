@@ -67,11 +67,12 @@ fn pid(hwnd: HWND) -> u32 {
     id
 }
 
-fn ordinary(process: HANDLE) -> bool {
+/// Whether it runs as administrator. With User Account Control switched off everything does.
+fn elevated(process: HANDLE) -> Option<bool> {
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
-            return false;
+            return None;
         }
         let mut info = TOKEN_ELEVATION::default();
         let ok = GetTokenInformation(
@@ -82,10 +83,18 @@ fn ordinary(process: HANDLE) -> bool {
             &mut 0,
         );
         let _ = CloseHandle(token);
-        ok.is_ok() && info.TokenIsElevated == 0
+        ok.is_ok().then_some(info.TokenIsElevated != 0)
     }
 }
 
+/// The helper asks Explorer, and carries out what is chosen with the rights of the shell. So both
+/// must have the same ones.
+fn equal(process: HANDLE) -> bool {
+    let own = elevated(unsafe { GetCurrentProcess() });
+    own.is_some() && own == elevated(process)
+}
+
+/// Explorer itself, with the same rights as the shell.
 fn explorer(id: u32) -> bool {
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else {
@@ -93,7 +102,7 @@ fn explorer(id: u32) -> bool {
         };
         let mut path = [0u16; 512];
         let mut len = path.len() as u32;
-        let ok = ordinary(process)
+        let ok = equal(process)
             && QueryFullProcessImageNameW(
                 process,
                 PROCESS_NAME_WIN32,
@@ -293,6 +302,21 @@ fn mouse(message: u32, event: &MSLLHOOKSTRUCT) -> bool {
     }
 }
 
+/// A right click beside the window in front first brings Explorer there, and only then this listens.
+/// So the button may be down by now.
+fn catch_up() {
+    let mut pt = POINT::default();
+    let down = unsafe {
+        let _ = GetCursorPos(&mut pt);
+        GetAsyncKeyState(VK_RBUTTON.0.into()) < 0
+    };
+    if down && let Some(front) = FRONT.get() {
+        let skip = modified();
+        let target = if skip { None } else { hit(front, pt) };
+        GESTURE.with_borrow_mut(|g| g.down(target, skip));
+    }
+}
+
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && mouse(w.0 as u32, unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) }) {
         return LRESULT(1);
@@ -350,6 +374,7 @@ fn run(
                 }
                 if next.is_some() {
                     mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(hook), None, 0).ok();
+                    catch_up();
                 }
             }
             if warm.swap(mouse.is_some(), Ordering::AcqRel) != mouse.is_some() {
@@ -466,8 +491,8 @@ pub struct Listener {
 impl Listener {
     /// Start once, only on the real desktop when the setting is enabled.
     pub fn start(notify: impl Fn(Event) + Send + 'static) -> io::Result<Self> {
-        if super::testing() || !ordinary(unsafe { GetCurrentProcess() }) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        if super::testing() {
+            return Err(io::Error::other("not in a test"));
         }
         let (tx, rx) = mpsc::sync_channel::<Option<Pending>>(0);
         let stop = Arc::new(AtomicBool::new(false));
@@ -528,5 +553,21 @@ impl Drop for Listener {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only asks, and only what the shell asks when Explorer comes in front.
+    #[test]
+    #[ignore = "requires the desktop of Explorer"]
+    fn the_explorer_of_this_desktop_counts() {
+        let shell = unsafe { GetShellWindow() };
+        let start = Instant::now();
+        assert!(explorer(pid(shell)));
+        let state = unsafe { SHQueryUserNotificationState() };
+        println!("{state:?} after {:?}", start.elapsed());
     }
 }
