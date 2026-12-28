@@ -192,6 +192,13 @@ impl Genie {
         Ok(())
     }
 
+    /// The windows that this draws in. There can be more of them after each start.
+    pub fn windows(&self) -> Vec<HWND> {
+        let s = self.state.borrow();
+        let active = s.active.iter().map(|own| &own.overlay);
+        active.chain(&s.spare).map(|own| own.host.0).collect()
+    }
+
     /// Follow the opening slot. The rectangle is the picture inside the slot.
     pub fn aim(&self, hwnd: HWND, tile: RECT) {
         if let Some(a) = self

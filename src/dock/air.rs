@@ -67,6 +67,13 @@ impl Air {
         }
     }
 
+    /// The glass doesn't show what flies in front of it.
+    pub fn keep_genie_out(&self) {
+        if let (Some(genie), Some(engine)) = (&self.genie, &self.engine) {
+            engine.hide_also(&genie.windows());
+        }
+    }
+
     /// Follows what was just drawn.
     pub fn hears(&mut self, laid: &Laid) {
         let pixels = |v: f64| (v * self.scale).round() as i32;

@@ -407,10 +407,15 @@ impl BackdropEngine {
         ctrl.hidden.extend(hidden.iter().map(|h| h.0 as usize));
     }
 
-    /// Windows that are not read either.
+    /// Windows that are not read either, for as long as they are there.
     pub fn hide_also(&self, hidden: &[HWND]) {
-        let mut ctrl = self.sync.0.lock().unwrap();
-        ctrl.hidden.extend(hidden.iter().map(|h| h.0 as usize));
+        let all = &mut self.sync.0.lock().unwrap().hidden;
+        all.retain(|own| unsafe { IsWindow(Some(HWND(*own as *mut c_void))).as_bool() });
+        for own in hidden.iter().map(|own| own.0 as usize) {
+            if !all.contains(&own) {
+                all.push(own);
+            }
+        }
     }
 
     /// At which edge of the screen panels begin.

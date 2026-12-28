@@ -588,6 +588,7 @@ impl Dock {
                 genie::Effect::Scale
             };
         }
+        air.keep_genie_out();
     }
 
     /// Windows no longer animates what the genie does.
@@ -1036,6 +1037,7 @@ impl Dock {
         if let (Some(from), Some(genie)) = (from, &air.genie) {
             let done = lands(self.input, hwnd);
             genie.minimise(HWND(hwnd as *mut _), from, to, done);
+            air.keep_genie_out();
         }
     }
 
@@ -1056,8 +1058,10 @@ impl Dock {
         self.set_minimised(hwnd, false);
         self.shelf.remove(hwnd);
         self.refresh();
-        if let Some(genie) = &self.air.borrow().genie {
+        let air = self.air.borrow();
+        if let Some(genie) = &air.genie {
             genie.restore(HWND(hwnd as *mut _), to, true, lands(self.input, hwnd));
+            air.keep_genie_out();
         }
     }
 
