@@ -14,9 +14,16 @@ pub struct Platter {
 
 impl Platter {
     pub fn new(scale: f64) -> Self {
-        Self {
-            group: GlassGroup::new(scale),
+        let group = GlassGroup::new(scale);
+        // The last layer of a group is the light along its edge.
+        if let Some(light) = group.layer().sublayers().last() {
+            light.set_filters(vec![Filter::VibrantColorMatrix {
+                matrix: edge(),
+                clamp_limit: 1.,
+                preserves_hue: false,
+            }]);
         }
+        Self { group }
     }
 
     pub fn layer(&self) -> &Layer {
@@ -46,6 +53,20 @@ fn platter(high: f64, scale: f64) -> GlassMaterial {
         bleed_opacity: 0.,
         ..GlassMaterial::resolve(GlassVariant::Regular, size, Appearance::Dark, scale)
     }
+}
+
+/// The light along the edge, which is twice that of the library's glass.
+fn edge() -> ColorMatrix {
+    let (luminance, chroma, light) = (0.912, 1.1765, 0.25);
+    let mut matrix = ColorMatrix::IDENTITY;
+    for row in 0..3 {
+        for (at, part) in [0.2126, 0.7152, 0.0722].into_iter().enumerate() {
+            let own = if row == at { chroma } else { 0. };
+            matrix.0[row * 5 + at] = own + (luminance - chroma) * part;
+        }
+        matrix.0[row * 5 + 4] = light;
+    }
+    matrix
 }
 
 /// Lets a layer lighten what is below it, by `gray` of 255.
