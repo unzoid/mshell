@@ -57,15 +57,15 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{
                 INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-                SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_MEDIA_NEXT_TRACK,
-                VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_SHIFT, VK_V, VK_VOLUME_DOWN,
-                VK_VOLUME_MUTE, VK_VOLUME_UP,
+                SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+                VK_MEDIA_PREV_TRACK, VK_MENU, VK_SHIFT, VK_V, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
+                VK_VOLUME_UP,
             },
             Shell::{
                 BHID_EnumItems, DROPFILES, FILEOPERATION_FLAGS, FO_DELETE, FOF_ALLOWUNDO,
                 FOF_NOERRORUI, FOF_SILENT, FOLDERID_AppsFolder, IEnumShellItems, IShellItem,
-                KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SHEmptyRecycleBinW, SHELLEXECUTEINFOW,
-                SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW,
+                KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION,
+                SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHFILEOPSTRUCTW,
                 SHFileOperationW, SHGetKnownFolderItem, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
                 SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW, ShellExecuteW,
             },
@@ -236,13 +236,19 @@ impl Drop for ComGuard {
     }
 }
 
-struct ClipboardGuard;
+/// The clipboard, open. Windows opens it for a second thread of this process as well, and what
+/// one of them reads is freed when the other closes it, so only one may have it here.
+pub(crate) struct ClipboardGuard {
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
 
 impl ClipboardGuard {
-    fn open() -> Option<Self> {
+    pub(crate) fn open() -> Option<Self> {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(|own| own.into_inner());
         for _ in 0..5 {
             if unsafe { OpenClipboard(None).is_ok() } {
-                return Some(Self);
+                return Some(Self { _alone: alone });
             }
             thread::sleep(Duration::from_millis(8));
         }
@@ -279,7 +285,10 @@ fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
 /// process, and Windows shell/taskbar/desktop windows. If the foreground window is
 /// currently our own shell bar (e.g. user clicked the menu bar Spotlight icon), walks
 /// the top-level Z-order to recover the real application window immediately beneath.
-pub fn capture_previous_foreground_window(spotlight_hwnd: isize, owner_hwnd: isize) -> Option<isize> {
+pub fn capture_previous_foreground_window(
+    spotlight_hwnd: isize,
+    owner_hwnd: isize,
+) -> Option<isize> {
     let my_pid = unsafe { GetCurrentProcessId() };
     let fg = unsafe { GetForegroundWindow() };
     let fg_raw = fg.0 as isize;
@@ -540,7 +549,10 @@ fn send_ctrl_v() {
     }
 }
 
-fn key_input(vk: VIRTUAL_KEY, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS) -> INPUT {
+fn key_input(
+    vk: VIRTUAL_KEY,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS,
+) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -556,12 +568,7 @@ fn key_input(vk: VIRTUAL_KEY, flags: windows::Win32::UI::Input::KeyboardAndMouse
 }
 
 /// Encode straight-alpha RGBA pixels to a PNG file at `path`.
-fn save_rgba_png_to_path(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    path: &Path,
-) -> Result<(), String> {
+fn save_rgba_png_to_path(width: u32, height: u32, rgba: &[u8], path: &Path) -> Result<(), String> {
     if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
         return Err("Invalid image dimensions".to_string());
     }
@@ -585,7 +592,8 @@ fn save_rgba_png_to_path(
             premul.push(px[3]);
         }
     }
-    let pixmap = Pixmap::from_vec(premul, size).ok_or_else(|| "Failed to build PNG pixmap".to_string())?;
+    let pixmap =
+        Pixmap::from_vec(premul, size).ok_or_else(|| "Failed to build PNG pixmap".to_string())?;
     pixmap
         .save_png(path)
         .map_err(|e| format!("Failed to save PNG: {e}"))
@@ -598,10 +606,17 @@ pub fn save_rgba_png_to_desktop(
     rgba: &[u8],
     stem_prefix: &str,
 ) -> Result<PathBuf, String> {
-    let desktop = user_desktop_dir().ok_or_else(|| "Could not locate Desktop folder".to_string())?;
+    let desktop =
+        user_desktop_dir().ok_or_else(|| "Could not locate Desktop folder".to_string())?;
     let safe_prefix: String = stem_prefix
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let prefix = if safe_prefix.is_empty() {
         "Clipboard"
@@ -802,10 +817,7 @@ fn enumerate_apps_folder(start_menu_paths: &HashMap<String, PathBuf>) -> Vec<Dis
     out
 }
 
-fn scan_start_menu_shortcuts(
-    out: &mut Vec<DiscoveredApp>,
-    by_name: &mut HashMap<String, PathBuf>,
-) {
+fn scan_start_menu_shortcuts(out: &mut Vec<DiscoveredApp>, by_name: &mut HashMap<String, PathBuf>) {
     let mut roots = Vec::new();
     if let Some(pd) = std::env::var_os("ProgramData") {
         roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
@@ -968,9 +980,11 @@ pub fn focus_window(hwnd: isize) -> bool {
         let my_tid = GetCurrentThreadId();
         let target_tid = GetWindowThreadProcessId(target, None);
 
-        let attached_fg = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
-        let attached_target =
-            target_tid != 0 && target_tid != my_tid && AttachThreadInput(my_tid, target_tid, true).as_bool();
+        let attached_fg =
+            fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != my_tid
+            && AttachThreadInput(my_tid, target_tid, true).as_bool();
 
         let _ = BringWindowToTop(target);
         let ok = SetForegroundWindow(target).as_bool();
@@ -1058,7 +1072,10 @@ pub fn list_running_processes() -> Vec<RunningProcess> {
 
                     let group = groups.entry(lower.clone()).or_insert_with(|| {
                         let exe_path = query_process_exe_path(pid);
-                        let stem = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(&name);
+                        let stem = name
+                            .strip_suffix(".exe")
+                            .or_else(|| name.strip_suffix(".EXE"))
+                            .unwrap_or(&name);
                         RunningProcess {
                             name: name.clone(),
                             display_name: pretty_process_name(stem),
@@ -1095,7 +1112,11 @@ pub fn list_running_processes() -> Vec<RunningProcess> {
             .is_some()
             .cmp(&a.window_hwnd.is_some())
             .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
     });
     list
 }
@@ -1113,7 +1134,9 @@ pub fn terminate_process(pid: u32) -> Result<(), String> {
         && let Some(fname) = exe.file_name().and_then(|f| f.to_str())
         && is_protected_process_name(&fname.to_ascii_lowercase())
     {
-        return Err(format!("Refusing to terminate protected system process ({fname})"));
+        return Err(format!(
+            "Refusing to terminate protected system process ({fname})"
+        ));
     }
 
     unsafe {
@@ -1165,7 +1188,9 @@ fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
         .is_ok();
         let _ = CloseHandle(handle);
         if ok && len > 0 {
-            Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+            Some(PathBuf::from(String::from_utf16_lossy(
+                &buf[..len as usize],
+            )))
         } else {
             None
         }
@@ -1380,10 +1405,19 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
 
 /// Move a file or folder to the Windows Recycle Bin.
 pub fn trash_file(path: &Path) -> Result<(), String> {
+    let path = path.to_owned();
+    crate::system::beside(move || trash_file_now(&path))
+}
+
+fn trash_file_now(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("File no longer exists".to_string());
     }
-    recycle(&[path.to_path_buf()], HWND::default(), FOF_SILENT | FOF_NOERRORUI)
+    recycle(
+        &[path.to_path_buf()],
+        HWND::default(),
+        FOF_SILENT | FOF_NOERRORUI,
+    )
 }
 
 /// Move files and folders to the Windows Recycle Bin (`SHFileOperationW` `FO_DELETE` + `FOF_ALLOWUNDO`).
@@ -1428,10 +1462,17 @@ pub fn validate_windows_filename(new_name: &str) -> Result<String, String> {
         return Err("Filename cannot end with a dot or space".to_string());
     }
     const ILLEGAL: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-    if trimmed.chars().any(|c| c.is_control() || ILLEGAL.contains(&c)) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || ILLEGAL.contains(&c))
+    {
         return Err("Filename contains invalid characters".to_string());
     }
-    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
     const RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -1621,7 +1662,19 @@ fn describe_file_kind(path: &Path, is_dir: bool) -> String {
     }
 }
 
+/// Opens it on a thread of its own. The Shell runs a message loop while it opens something, and on
+/// the thread of the windows that would call back into a view that is still busy with the click.
 fn shell_execute(verb: &str, target: &str, params: &str) -> Result<(), String> {
+    let (verb, target, params) = (verb.to_owned(), target.to_owned(), params.to_owned());
+    crate::system::aside(move || {
+        if let Err(err) = shell_execute_now(&verb, &target, &params) {
+            eprintln!("{err}");
+        }
+    });
+    Ok(())
+}
+
+fn shell_execute_now(verb: &str, target: &str, params: &str) -> Result<(), String> {
     let verb_h = HSTRING::from(verb);
     let target_h = HSTRING::from(target);
     let params_h = HSTRING::from(params);
@@ -1642,7 +1695,10 @@ fn shell_execute(verb: &str, target: &str, params: &str) -> Result<(), String> {
             if (hinst.0 as isize) > 32 {
                 return Ok(());
             }
-            return Err(format!("Elevated launch failed (code {})", hinst.0 as isize));
+            return Err(format!(
+                "Elevated launch failed (code {})",
+                hinst.0 as isize
+            ));
         }
 
         let mut sei = SHELLEXECUTEINFOW {
@@ -1672,6 +1728,10 @@ fn shell_execute(verb: &str, target: &str, params: &str) -> Result<(), String> {
 
 /// Empty the Windows Recycle Bin silently without confirmation prompts.
 pub fn empty_recycle_bin() -> Result<(), String> {
+    crate::system::beside(empty_recycle_bin_now)
+}
+
+fn empty_recycle_bin_now() -> Result<(), String> {
     let res = unsafe {
         SHEmptyRecycleBinW(
             None,
@@ -1753,7 +1813,10 @@ pub fn restart_explorer() -> Result<(), String> {
 
 /// Execute a shell command either interactively in Windows Terminal (fallback PowerShell)
 /// or silently capturing `stdout`/`stderr` (returning `Ok(Some(ShellCommandOutput))`).
-pub fn run_shell_command(cmd: &str, open_in_terminal: bool) -> Result<Option<ShellCommandOutput>, String> {
+pub fn run_shell_command(
+    cmd: &str,
+    open_in_terminal: bool,
+) -> Result<Option<ShellCommandOutput>, String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return Err("Empty command".to_string());
@@ -1822,8 +1885,12 @@ pub fn local_ip_addresses() -> Vec<String> {
         for host in names {
             if let Ok(raw) = host.CanonicalName() {
                 let s = raw.to_string_lossy();
-                let is_ipv4 = s.parse::<std::net::Ipv4Addr>().is_ok_and(|a| !a.is_loopback() && !a.is_link_local());
-                let is_ipv6 = s.parse::<std::net::Ipv6Addr>().is_ok_and(|a| !a.is_loopback());
+                let is_ipv4 = s
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|a| !a.is_loopback() && !a.is_link_local());
+                let is_ipv6 = s
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok_and(|a| !a.is_loopback());
                 if (is_ipv4 || is_ipv6) && seen.insert(s.clone()) {
                     ips.push(s);
                 }
@@ -1837,6 +1904,26 @@ pub fn local_ip_addresses() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_thread_has_the_clipboard() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static INSIDE: AtomicU32 = AtomicU32::new(0);
+        let threads = [(); 4].map(|_| {
+            thread::spawn(|| {
+                for _ in 0..50 {
+                    if let Some(_guard) = ClipboardGuard::open() {
+                        assert_eq!(INSIDE.fetch_add(1, Ordering::SeqCst), 0);
+                        thread::yield_now();
+                        INSIDE.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            })
+        });
+        for own in threads {
+            own.join().unwrap();
+        }
+    }
 
     #[test]
     fn validate_filename_rejects_illegal_and_reserved_names() {

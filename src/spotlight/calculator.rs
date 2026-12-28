@@ -144,14 +144,8 @@ pub fn parse_color(input: &str) -> Option<ColorPreview> {
     }
 
     let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower
-        .strip_prefix("rgb(")
-        .and_then(|v| v.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner
-            .split([',', ' '])
-            .filter(|p| !p.is_empty())
-            .collect();
+    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split([',', ' ']).filter(|p| !p.is_empty()).collect();
         if parts.len() == 3 {
             let r = parts[0].parse::<u8>().ok()?;
             let g = parts[1].parse::<u8>().ok()?;
@@ -161,14 +155,8 @@ pub fn parse_color(input: &str) -> Option<ColorPreview> {
         return None;
     }
 
-    if let Some(inner) = lower
-        .strip_prefix("hsl(")
-        .and_then(|v| v.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner
-            .split([',', ' '])
-            .filter(|p| !p.is_empty())
-            .collect();
+    if let Some(inner) = lower.strip_prefix("hsl(").and_then(|v| v.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split([',', ' ']).filter(|p| !p.is_empty()).collect();
         if parts.len() == 3 {
             let h = parts[0].trim_end_matches("deg").parse::<f64>().ok()?;
             let sat = parts[1].trim_end_matches('%').parse::<f64>().ok()?;
@@ -337,8 +325,7 @@ fn generate_password(len: usize, mut seed: u64) -> String {
     const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
     const DIGITS: &[u8] = b"23456789";
     const SYMBOLS: &[u8] = b"!@#$%^&*-_=+?";
-    const ALL: &[u8] =
-        b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+?";
+    const ALL: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+?";
 
     let len = len.clamp(6, 128);
     let mut out = Vec::with_capacity(len);
@@ -555,11 +542,52 @@ fn eval_utility(
 
 fn generate_lorem(words: usize) -> String {
     const BANK: &[&str] = &[
-        "lorem", "ipsum", "dolor", "sit", "amet", "consectetur", "adipiscing", "elit", "sed", "do",
-        "eiusmod", "tempor", "incididunt", "ut", "labore", "et", "dolore", "magna", "aliqua",
-        "enim", "ad", "minim", "veniam", "quis", "nostrud", "exercitation", "ullamco", "laboris",
-        "nisi", "aliquip", "ex", "ea", "commodo", "consequat", "duis", "aute", "irure", "in",
-        "reprehenderit", "voluptate", "velit", "esse", "cillum", "fugiat", "nulla", "pariatur",
+        "lorem",
+        "ipsum",
+        "dolor",
+        "sit",
+        "amet",
+        "consectetur",
+        "adipiscing",
+        "elit",
+        "sed",
+        "do",
+        "eiusmod",
+        "tempor",
+        "incididunt",
+        "ut",
+        "labore",
+        "et",
+        "dolore",
+        "magna",
+        "aliqua",
+        "enim",
+        "ad",
+        "minim",
+        "veniam",
+        "quis",
+        "nostrud",
+        "exercitation",
+        "ullamco",
+        "laboris",
+        "nisi",
+        "aliquip",
+        "ex",
+        "ea",
+        "commodo",
+        "consequat",
+        "duis",
+        "aute",
+        "irure",
+        "in",
+        "reprehenderit",
+        "voluptate",
+        "velit",
+        "esse",
+        "cillum",
+        "fugiat",
+        "nulla",
+        "pariatur",
     ];
     let mut out = String::new();
     for i in 0..words {
@@ -606,10 +634,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 }
 
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let mut clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.is_empty() || clean.len() % 4 == 1 {
         return None;
     }
@@ -771,7 +796,10 @@ fn month_name(m: u32) -> &'static str {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("")
+    MONTHS
+        .get(m.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("")
 }
 
 fn format_clock_12(h: u32, m: u32) -> String {
@@ -784,7 +812,12 @@ fn eval_datetime_or_tz(q: &str) -> Option<CalcResult> {
     let lower = q.to_ascii_lowercase();
     let now_unix = unix_now_secs();
 
-    if lower == "now" || lower == "time" || lower == "today" || lower == "unix" || lower == "timestamp" {
+    if lower == "now"
+        || lower == "time"
+        || lower == "today"
+        || lower == "unix"
+        || lower == "timestamp"
+    {
         let (y, m, d, hh, mm, ss) = local_datetime_parts();
         let days = days_from_civil(y, m, d);
         let iso = format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}");
@@ -979,7 +1012,11 @@ fn lookup_timezone(city: &str) -> Option<(&'static str, i32)> {
     Some(entry)
 }
 
-fn parse_target_date(input: &str, current_year: i32, today_days: i64) -> Option<(i32, u32, u32, String)> {
+fn parse_target_date(
+    input: &str,
+    current_year: i32,
+    today_days: i64,
+) -> Option<(i32, u32, u32, String)> {
     let lower = input.to_ascii_lowercase();
     if lower == "christmas" || lower == "xmas" {
         let mut y = current_year;
@@ -1190,126 +1227,270 @@ fn lookup_unit(raw: &str) -> Option<UnitSpec> {
     let u = raw.trim().to_ascii_lowercase();
     let spec = match u.as_str() {
         // Length (base: meter)
-        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => {
-            UnitSpec { dim: Length, to_base: 0.001, symbol: "mm" }
-        }
-        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => {
-            UnitSpec { dim: Length, to_base: 0.01, symbol: "cm" }
-        }
-        "m" | "meter" | "meters" | "metre" | "metres" => {
-            UnitSpec { dim: Length, to_base: 1.0, symbol: "m" }
-        }
-        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => {
-            UnitSpec { dim: Length, to_base: 1000.0, symbol: "km" }
-        }
-        "in" | "inch" | "inches" => {
-            UnitSpec { dim: Length, to_base: 0.0254, symbol: "in" }
-        }
-        "ft" | "foot" | "feet" => {
-            UnitSpec { dim: Length, to_base: 0.3048, symbol: "ft" }
-        }
-        "yd" | "yard" | "yards" => {
-            UnitSpec { dim: Length, to_base: 0.9144, symbol: "yd" }
-        }
-        "mi" | "mile" | "miles" => {
-            UnitSpec { dim: Length, to_base: 1609.344, symbol: "mi" }
-        }
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => UnitSpec {
+            dim: Length,
+            to_base: 0.001,
+            symbol: "mm",
+        },
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => UnitSpec {
+            dim: Length,
+            to_base: 0.01,
+            symbol: "cm",
+        },
+        "m" | "meter" | "meters" | "metre" | "metres" => UnitSpec {
+            dim: Length,
+            to_base: 1.0,
+            symbol: "m",
+        },
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => UnitSpec {
+            dim: Length,
+            to_base: 1000.0,
+            symbol: "km",
+        },
+        "in" | "inch" | "inches" => UnitSpec {
+            dim: Length,
+            to_base: 0.0254,
+            symbol: "in",
+        },
+        "ft" | "foot" | "feet" => UnitSpec {
+            dim: Length,
+            to_base: 0.3048,
+            symbol: "ft",
+        },
+        "yd" | "yard" | "yards" => UnitSpec {
+            dim: Length,
+            to_base: 0.9144,
+            symbol: "yd",
+        },
+        "mi" | "mile" | "miles" => UnitSpec {
+            dim: Length,
+            to_base: 1609.344,
+            symbol: "mi",
+        },
 
         // Mass (base: kilogram)
-        "mg" | "milligram" | "milligrams" => {
-            UnitSpec { dim: Mass, to_base: 1e-6, symbol: "mg" }
-        }
-        "g" | "gram" | "grams" => {
-            UnitSpec { dim: Mass, to_base: 1e-3, symbol: "g" }
-        }
-        "kg" | "kilogram" | "kilograms" => {
-            UnitSpec { dim: Mass, to_base: 1.0, symbol: "kg" }
-        }
-        "oz" | "ounce" | "ounces" => {
-            UnitSpec { dim: Mass, to_base: 0.028349523125, symbol: "oz" }
-        }
-        "lb" | "lbs" | "pound" | "pounds" => {
-            UnitSpec { dim: Mass, to_base: 0.45359237, symbol: "lb" }
-        }
-        "st" | "stone" | "stones" => {
-            UnitSpec { dim: Mass, to_base: 6.35029318, symbol: "st" }
-        }
+        "mg" | "milligram" | "milligrams" => UnitSpec {
+            dim: Mass,
+            to_base: 1e-6,
+            symbol: "mg",
+        },
+        "g" | "gram" | "grams" => UnitSpec {
+            dim: Mass,
+            to_base: 1e-3,
+            symbol: "g",
+        },
+        "kg" | "kilogram" | "kilograms" => UnitSpec {
+            dim: Mass,
+            to_base: 1.0,
+            symbol: "kg",
+        },
+        "oz" | "ounce" | "ounces" => UnitSpec {
+            dim: Mass,
+            to_base: 0.028349523125,
+            symbol: "oz",
+        },
+        "lb" | "lbs" | "pound" | "pounds" => UnitSpec {
+            dim: Mass,
+            to_base: 0.45359237,
+            symbol: "lb",
+        },
+        "st" | "stone" | "stones" => UnitSpec {
+            dim: Mass,
+            to_base: 6.35029318,
+            symbol: "st",
+        },
 
         // Temperature
-        "c" | "°c" | "celsius" | "degc" => {
-            UnitSpec { dim: Temp, to_base: 0.0, symbol: "°C" }
-        }
-        "f" | "°f" | "fahrenheit" | "degf" => {
-            UnitSpec { dim: Temp, to_base: 1.0, symbol: "°F" }
-        }
-        "k" | "kelvin" => {
-            UnitSpec { dim: Temp, to_base: 2.0, symbol: "K" }
-        }
+        "c" | "°c" | "celsius" | "degc" => UnitSpec {
+            dim: Temp,
+            to_base: 0.0,
+            symbol: "°C",
+        },
+        "f" | "°f" | "fahrenheit" | "degf" => UnitSpec {
+            dim: Temp,
+            to_base: 1.0,
+            symbol: "°F",
+        },
+        "k" | "kelvin" => UnitSpec {
+            dim: Temp,
+            to_base: 2.0,
+            symbol: "K",
+        },
 
         // Data (base: byte)
-        "b" | "byte" | "bytes" => UnitSpec { dim: Data, to_base: 1.0, symbol: "B" },
-        "kb" => UnitSpec { dim: Data, to_base: 1_000.0, symbol: "KB" },
-        "mb" => UnitSpec { dim: Data, to_base: 1_000_000.0, symbol: "MB" },
-        "gb" => UnitSpec { dim: Data, to_base: 1_000_000_000.0, symbol: "GB" },
-        "tb" => UnitSpec { dim: Data, to_base: 1_000_000_000_000.0, symbol: "TB" },
-        "kib" => UnitSpec { dim: Data, to_base: 1024.0, symbol: "KiB" },
-        "mib" => UnitSpec { dim: Data, to_base: 1_048_576.0, symbol: "MiB" },
-        "gib" => UnitSpec { dim: Data, to_base: 1_073_741_824.0, symbol: "GiB" },
-        "tib" => UnitSpec { dim: Data, to_base: 1_099_511_627_776.0, symbol: "TiB" },
+        "b" | "byte" | "bytes" => UnitSpec {
+            dim: Data,
+            to_base: 1.0,
+            symbol: "B",
+        },
+        "kb" => UnitSpec {
+            dim: Data,
+            to_base: 1_000.0,
+            symbol: "KB",
+        },
+        "mb" => UnitSpec {
+            dim: Data,
+            to_base: 1_000_000.0,
+            symbol: "MB",
+        },
+        "gb" => UnitSpec {
+            dim: Data,
+            to_base: 1_000_000_000.0,
+            symbol: "GB",
+        },
+        "tb" => UnitSpec {
+            dim: Data,
+            to_base: 1_000_000_000_000.0,
+            symbol: "TB",
+        },
+        "kib" => UnitSpec {
+            dim: Data,
+            to_base: 1024.0,
+            symbol: "KiB",
+        },
+        "mib" => UnitSpec {
+            dim: Data,
+            to_base: 1_048_576.0,
+            symbol: "MiB",
+        },
+        "gib" => UnitSpec {
+            dim: Data,
+            to_base: 1_073_741_824.0,
+            symbol: "GiB",
+        },
+        "tib" => UnitSpec {
+            dim: Data,
+            to_base: 1_099_511_627_776.0,
+            symbol: "TiB",
+        },
 
         // Time (base: second)
-        "ms" | "millisecond" | "milliseconds" => {
-            UnitSpec { dim: Time, to_base: 0.001, symbol: "ms" }
-        }
-        "s" | "sec" | "secs" | "second" | "seconds" => {
-            UnitSpec { dim: Time, to_base: 1.0, symbol: "s" }
-        }
-        "min" | "mins" | "minute" | "minutes" => {
-            UnitSpec { dim: Time, to_base: 60.0, symbol: "min" }
-        }
-        "h" | "hr" | "hrs" | "hour" | "hours" => {
-            UnitSpec { dim: Time, to_base: 3600.0, symbol: "h" }
-        }
-        "d" | "day" | "days" => {
-            UnitSpec { dim: Time, to_base: 86_400.0, symbol: "d" }
-        }
-        "wk" | "wks" | "week" | "weeks" => {
-            UnitSpec { dim: Time, to_base: 604_800.0, symbol: "wk" }
-        }
-        "yr" | "yrs" | "year" | "years" => {
-            UnitSpec { dim: Time, to_base: 31_557_600.0, symbol: "yr" }
-        }
+        "ms" | "millisecond" | "milliseconds" => UnitSpec {
+            dim: Time,
+            to_base: 0.001,
+            symbol: "ms",
+        },
+        "s" | "sec" | "secs" | "second" | "seconds" => UnitSpec {
+            dim: Time,
+            to_base: 1.0,
+            symbol: "s",
+        },
+        "min" | "mins" | "minute" | "minutes" => UnitSpec {
+            dim: Time,
+            to_base: 60.0,
+            symbol: "min",
+        },
+        "h" | "hr" | "hrs" | "hour" | "hours" => UnitSpec {
+            dim: Time,
+            to_base: 3600.0,
+            symbol: "h",
+        },
+        "d" | "day" | "days" => UnitSpec {
+            dim: Time,
+            to_base: 86_400.0,
+            symbol: "d",
+        },
+        "wk" | "wks" | "week" | "weeks" => UnitSpec {
+            dim: Time,
+            to_base: 604_800.0,
+            symbol: "wk",
+        },
+        "yr" | "yrs" | "year" | "years" => UnitSpec {
+            dim: Time,
+            to_base: 31_557_600.0,
+            symbol: "yr",
+        },
 
         // Speed (base: m/s)
-        "m/s" | "mps" => UnitSpec { dim: Speed, to_base: 1.0, symbol: "m/s" },
-        "km/h" | "kmh" | "kph" => UnitSpec { dim: Speed, to_base: 1.0 / 3.6, symbol: "km/h" },
-        "mph" => UnitSpec { dim: Speed, to_base: 0.44704, symbol: "mph" },
-        "kt" | "kts" | "knot" | "knots" => {
-            UnitSpec { dim: Speed, to_base: 0.5144444444444445, symbol: "kt" }
-        }
+        "m/s" | "mps" => UnitSpec {
+            dim: Speed,
+            to_base: 1.0,
+            symbol: "m/s",
+        },
+        "km/h" | "kmh" | "kph" => UnitSpec {
+            dim: Speed,
+            to_base: 1.0 / 3.6,
+            symbol: "km/h",
+        },
+        "mph" => UnitSpec {
+            dim: Speed,
+            to_base: 0.44704,
+            symbol: "mph",
+        },
+        "kt" | "kts" | "knot" | "knots" => UnitSpec {
+            dim: Speed,
+            to_base: 0.5144444444444445,
+            symbol: "kt",
+        },
 
         // Area (base: m²)
-        "sqm" | "m2" | "m²" => UnitSpec { dim: Area, to_base: 1.0, symbol: "m²" },
-        "sqft" | "ft2" | "ft²" => UnitSpec { dim: Area, to_base: 0.09290304, symbol: "ft²" },
-        "sqkm" | "km2" | "km²" => UnitSpec { dim: Area, to_base: 1_000_000.0, symbol: "km²" },
-        "sqmi" | "mi2" | "mi²" => UnitSpec { dim: Area, to_base: 2_589_988.110336, symbol: "mi²" },
-        "acre" | "acres" => UnitSpec { dim: Area, to_base: 4046.8564224, symbol: "acres" },
-        "ha" | "hectare" | "hectares" => UnitSpec { dim: Area, to_base: 10_000.0, symbol: "ha" },
+        "sqm" | "m2" | "m²" => UnitSpec {
+            dim: Area,
+            to_base: 1.0,
+            symbol: "m²",
+        },
+        "sqft" | "ft2" | "ft²" => UnitSpec {
+            dim: Area,
+            to_base: 0.09290304,
+            symbol: "ft²",
+        },
+        "sqkm" | "km2" | "km²" => UnitSpec {
+            dim: Area,
+            to_base: 1_000_000.0,
+            symbol: "km²",
+        },
+        "sqmi" | "mi2" | "mi²" => UnitSpec {
+            dim: Area,
+            to_base: 2_589_988.110336,
+            symbol: "mi²",
+        },
+        "acre" | "acres" => UnitSpec {
+            dim: Area,
+            to_base: 4046.8564224,
+            symbol: "acres",
+        },
+        "ha" | "hectare" | "hectares" => UnitSpec {
+            dim: Area,
+            to_base: 10_000.0,
+            symbol: "ha",
+        },
 
         // Volume (base: liter)
-        "ml" | "milliliter" | "milliliters" => {
-            UnitSpec { dim: Volume, to_base: 0.001, symbol: "mL" }
-        }
-        "l" | "liter" | "liters" | "litre" | "litres" => {
-            UnitSpec { dim: Volume, to_base: 1.0, symbol: "L" }
-        }
-        "cup" | "cups" => UnitSpec { dim: Volume, to_base: 0.2365882365, symbol: "cup" },
-        "pt" | "pint" | "pints" => UnitSpec { dim: Volume, to_base: 0.473176473, symbol: "pt" },
-        "qt" | "quart" | "quarts" => UnitSpec { dim: Volume, to_base: 0.946352946, symbol: "qt" },
-        "gal" | "gallon" | "gallons" => {
-            UnitSpec { dim: Volume, to_base: 3.785411784, symbol: "gal" }
-        }
-        "floz" | "fl oz" => UnitSpec { dim: Volume, to_base: 0.0295735295625, symbol: "fl oz" },
+        "ml" | "milliliter" | "milliliters" => UnitSpec {
+            dim: Volume,
+            to_base: 0.001,
+            symbol: "mL",
+        },
+        "l" | "liter" | "liters" | "litre" | "litres" => UnitSpec {
+            dim: Volume,
+            to_base: 1.0,
+            symbol: "L",
+        },
+        "cup" | "cups" => UnitSpec {
+            dim: Volume,
+            to_base: 0.2365882365,
+            symbol: "cup",
+        },
+        "pt" | "pint" | "pints" => UnitSpec {
+            dim: Volume,
+            to_base: 0.473176473,
+            symbol: "pt",
+        },
+        "qt" | "quart" | "quarts" => UnitSpec {
+            dim: Volume,
+            to_base: 0.946352946,
+            symbol: "qt",
+        },
+        "gal" | "gallon" | "gallons" => UnitSpec {
+            dim: Volume,
+            to_base: 3.785411784,
+            symbol: "gal",
+        },
+        "floz" | "fl oz" => UnitSpec {
+            dim: Volume,
+            to_base: 0.0295735295625,
+            symbol: "fl oz",
+        },
         _ => return None,
     };
     Some(spec)
@@ -1376,7 +1557,10 @@ fn eval_unit_conversion(q: &str) -> Option<CalcResult> {
         copy_variants: vec![
             ("Copy Result", primary.clone()),
             ("Copy Number Only", formatted_num),
-            ("Copy Full Conversion", format!("{input_pretty} = {primary}")),
+            (
+                "Copy Full Conversion",
+                format!("{input_pretty} = {primary}"),
+            ),
         ],
     })
 }
@@ -1705,7 +1889,10 @@ mod tests {
         assert_eq!(eval_math("abs(-42.5)").as_deref(), Some("42.5"));
         assert_eq!(eval_math("log(1000)").as_deref(), Some("3"));
         assert_eq!(eval_math("ln(e)").as_deref(), Some("1"));
-        assert_eq!(eval_math("round(3.6) + floor(2.9) + ceil(1.1)").as_deref(), Some("8"));
+        assert_eq!(
+            eval_math("round(3.6) + floor(2.9) + ceil(1.1)").as_deref(),
+            Some("8")
+        );
         assert_eq!(eval_math("sin(0) + cos(0)").as_deref(), Some("1"));
         assert_eq!(eval_math("2026"), None);
     }
@@ -1722,27 +1909,67 @@ mod tests {
 
     #[test]
     fn base_conversions_work() {
-        assert_eq!(evaluate("0xff to dec", None, &[], 1).unwrap().primary_value, "255");
-        assert_eq!(evaluate("255 to hex", None, &[], 1).unwrap().primary_value, "0xFF");
-        assert_eq!(evaluate("42 to bin", None, &[], 1).unwrap().primary_value, "0b101010");
-        assert_eq!(evaluate("0b101010", None, &[], 1).unwrap().primary_value, "42");
+        assert_eq!(
+            evaluate("0xff to dec", None, &[], 1).unwrap().primary_value,
+            "255"
+        );
+        assert_eq!(
+            evaluate("255 to hex", None, &[], 1).unwrap().primary_value,
+            "0xFF"
+        );
+        assert_eq!(
+            evaluate("42 to bin", None, &[], 1).unwrap().primary_value,
+            "0b101010"
+        );
+        assert_eq!(
+            evaluate("0b101010", None, &[], 1).unwrap().primary_value,
+            "42"
+        );
     }
 
     #[test]
     fn temperature_preview_works_without_a_destination() {
-        assert_eq!(evaluate("10 f", None, &[], 1).unwrap().primary_value, "-12.22 °C");
-        assert_eq!(evaluate("0°C", None, &[], 1).unwrap().primary_value, "32 °F");
-        assert_eq!(evaluate("10 f to c", None, &[], 1).unwrap().primary_value, "-12.222222 °C");
+        assert_eq!(
+            evaluate("10 f", None, &[], 1).unwrap().primary_value,
+            "-12.22 °C"
+        );
+        assert_eq!(
+            evaluate("0°C", None, &[], 1).unwrap().primary_value,
+            "32 °F"
+        );
+        assert_eq!(
+            evaluate("10 f to c", None, &[], 1).unwrap().primary_value,
+            "-12.222222 °C"
+        );
         assert!(eval_unit_conversion("10 km").is_none());
     }
 
     #[test]
     fn unit_conversions_cover_all_dimensions() {
-        assert_eq!(evaluate("100 c to f", None, &[], 1).unwrap().primary_value, "212 °F");
-        assert_eq!(evaluate("1 km to m", None, &[], 1).unwrap().primary_value, "1000 m");
-        assert_eq!(evaluate("1 gib to mib", None, &[], 1).unwrap().primary_value, "1024 MiB");
-        assert_eq!(evaluate("2 h to min", None, &[], 1).unwrap().primary_value, "120 min");
-        assert_eq!(evaluate("1000 ml to l", None, &[], 1).unwrap().primary_value, "1 L");
+        assert_eq!(
+            evaluate("100 c to f", None, &[], 1).unwrap().primary_value,
+            "212 °F"
+        );
+        assert_eq!(
+            evaluate("1 km to m", None, &[], 1).unwrap().primary_value,
+            "1000 m"
+        );
+        assert_eq!(
+            evaluate("1 gib to mib", None, &[], 1)
+                .unwrap()
+                .primary_value,
+            "1024 MiB"
+        );
+        assert_eq!(
+            evaluate("2 h to min", None, &[], 1).unwrap().primary_value,
+            "120 min"
+        );
+        assert_eq!(
+            evaluate("1000 ml to l", None, &[], 1)
+                .unwrap()
+                .primary_value,
+            "1 L"
+        );
     }
 
     #[test]

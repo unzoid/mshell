@@ -19,9 +19,10 @@ use windows::{
             },
         },
         UI::WindowsAndMessaging::{
-            GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE,
-            SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
-            ShowWindow, WM_CLOSE,
+            GWL_STYLE, GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+            IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE,
+            WS_MAXIMIZEBOX, WS_THICKFRAME,
         },
     },
     core::BOOL,
@@ -204,7 +205,9 @@ impl WindowLayout {
             Self::MakeLarger => &["window", "larger", "bigger", "grow", "expand", "resize"],
             Self::MakeSmaller => &["window", "smaller", "shrink", "contract", "resize"],
             Self::NextDisplay => &["window", "next", "display", "monitor", "screen", "move"],
-            Self::PreviousDisplay => &["window", "previous", "prev", "display", "monitor", "screen"],
+            Self::PreviousDisplay => {
+                &["window", "previous", "prev", "display", "monitor", "screen"]
+            }
             Self::Minimize => &["window", "minimize", "hide", "dock"],
             Self::Close => &["window", "close", "quit", "exit"],
         }
@@ -326,7 +329,7 @@ pub fn expand_for_dwm_margins(visible_target: PixelRect, margins: FrameMargins) 
 }
 
 /// Compute the target visible `PixelRect` for a single-monitor layout command.
-/// Returns `None` for state/multi-monitor commands (`Maximize`, `Restore`, `Minimize`, `Close`,
+/// Returns `None` for state/multi-monitor commands (`Restore`, `Minimize`, `Close`,
 /// `NextDisplay`, `PreviousDisplay`) which are handled separately.
 pub fn compute_layout_rect(
     layout: WindowLayout,
@@ -342,10 +345,16 @@ pub fn compute_layout_rect(
 
     let rect = match layout {
         // Halves
-        WindowLayout::LeftHalf => PixelRect::new(work.left, work.top, work.left + half_w, work.bottom),
-        WindowLayout::RightHalf => PixelRect::new(work.left + half_w, work.top, work.right, work.bottom),
+        WindowLayout::LeftHalf => {
+            PixelRect::new(work.left, work.top, work.left + half_w, work.bottom)
+        }
+        WindowLayout::RightHalf => {
+            PixelRect::new(work.left + half_w, work.top, work.right, work.bottom)
+        }
         WindowLayout::TopHalf => PixelRect::new(work.left, work.top, work.right, work.top + half_h),
-        WindowLayout::BottomHalf => PixelRect::new(work.left, work.top + half_h, work.right, work.bottom),
+        WindowLayout::BottomHalf => {
+            PixelRect::new(work.left, work.top + half_h, work.right, work.bottom)
+        }
 
         // Quarters
         WindowLayout::TopLeft => {
@@ -354,12 +363,18 @@ pub fn compute_layout_rect(
         WindowLayout::TopRight => {
             PixelRect::new(work.left + half_w, work.top, work.right, work.top + half_h)
         }
-        WindowLayout::BottomLeft => {
-            PixelRect::new(work.left, work.top + half_h, work.left + half_w, work.bottom)
-        }
-        WindowLayout::BottomRight => {
-            PixelRect::new(work.left + half_w, work.top + half_h, work.right, work.bottom)
-        }
+        WindowLayout::BottomLeft => PixelRect::new(
+            work.left,
+            work.top + half_h,
+            work.left + half_w,
+            work.bottom,
+        ),
+        WindowLayout::BottomRight => PixelRect::new(
+            work.left + half_w,
+            work.top + half_h,
+            work.right,
+            work.bottom,
+        ),
 
         // Thirds
         WindowLayout::FirstThird => {
@@ -382,13 +397,13 @@ pub fn compute_layout_rect(
         }
 
         // Sizing & Placement
-        WindowLayout::Center => {
-            let cw = current.width().clamp(MIN_WINDOW_W.min(w), w);
-            let ch = current.height().clamp(MIN_WINDOW_H.min(h), h);
-            let x = work.left + (w - cw) / 2;
-            let y = work.top + (h - ch) / 2;
-            PixelRect::from_xywh(x, y, cw, ch)
-        }
+        // Windows applies this one itself, preserving the restore bounds.
+        WindowLayout::Maximize => work,
+        WindowLayout::Center => centered(
+            work,
+            current.width().clamp(1, w),
+            current.height().clamp(1, h),
+        ),
         WindowLayout::AlmostMaximize => {
             let target_w = ((w as f64) * 0.86).round() as i32;
             let target_h = ((h as f64) * 0.86).round() as i32;
@@ -425,8 +440,7 @@ pub fn compute_layout_rect(
             PixelRect::from_xywh(left, top, new_w, new_h)
         }
 
-        WindowLayout::Maximize
-        | WindowLayout::Restore
+        WindowLayout::Restore
         | WindowLayout::NextDisplay
         | WindowLayout::PreviousDisplay
         | WindowLayout::Minimize
@@ -434,6 +448,23 @@ pub fn compute_layout_rect(
     };
 
     Some(rect)
+}
+
+fn centered(work: PixelRect, width: i32, height: i32) -> PixelRect {
+    PixelRect::from_xywh(
+        work.left + (work.width() - width) / 2,
+        work.top + (work.height() - height) / 2,
+        width,
+        height,
+    )
+}
+
+fn allows_layout(layout: WindowLayout, style: u32) -> bool {
+    match layout {
+        WindowLayout::LeftHalf | WindowLayout::RightHalf => style & WS_THICKFRAME.0 != 0,
+        WindowLayout::Maximize => style & WS_MAXIMIZEBOX.0 != 0 && style & WS_THICKFRAME.0 != 0,
+        _ => true,
+    }
 }
 
 /// Compute the destination visible rectangle when moving a window from `src_work` to `dst_work`,
@@ -510,6 +541,10 @@ pub fn apply_layout(target_hwnd: isize, layout: WindowLayout) -> Result<String, 
             return Err("Target window is not visible".to_string());
         }
 
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if !allows_layout(layout, style) {
+            return Err("This window can’t be resized.".to_string());
+        }
         match layout {
             WindowLayout::Minimize => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -539,13 +574,29 @@ pub fn apply_layout(target_hwnd: isize, layout: WindowLayout) -> Result<String, 
             _ => {}
         }
 
-        // Un-maximize / un-minimize before computing geometry and repositioning.
+        // The restore bounds can be on a different monitor.
+        let work =
+            monitor_work_area(hwnd).ok_or_else(|| "Could not query monitor info".to_string())?;
         if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
 
-        let work = monitor_work_area(hwnd).ok_or_else(|| "Could not query monitor info".to_string())?;
         let (current_visible, margins) = read_window_visible_and_margins(hwnd)?;
+        if layout == WindowLayout::Center && style & WS_THICKFRAME.0 == 0 {
+            let frame = centered(work, current_visible.width(), current_visible.height());
+            let outer = expand_for_dwm_margins(frame, margins);
+            SetWindowPos(
+                hwnd,
+                None,
+                outer.left,
+                outer.top,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE,
+            )
+            .map_err(|e| format!("Failed to center window: {e}"))?;
+            return Ok(layout.toast_label().to_string());
+        }
         let Some(target_visible) = compute_layout_rect(layout, work, current_visible) else {
             return Err("Unsupported layout".to_string());
         };
@@ -713,6 +764,56 @@ mod tests {
         assert_eq!(top, PixelRect::new(0, 40, 1920, 560));
         assert_eq!(bottom, PixelRect::new(0, 560, 1920, 1080));
         assert_eq!(top.bottom, bottom.top);
+    }
+
+    #[test]
+    fn command_center_uses_the_targets_work_area_and_invisible_borders() {
+        let margins = FrameMargins {
+            left: 7,
+            top: 1,
+            right: 8,
+            bottom: 6,
+        };
+        for (x, y) in [(-1921, -240), (0, 40), (2560, 300)] {
+            let work = PixelRect::from_xywh(x, y, 1921, 1040);
+            let outer = |layout| {
+                let frame = compute_layout_rect(layout, work, CUR).unwrap();
+                expand_for_dwm_margins(frame, margins)
+            };
+            assert_eq!(
+                outer(WindowLayout::LeftHalf),
+                PixelRect::new(x - 7, y - 1, x + 968, y + 1046)
+            );
+            assert_eq!(
+                outer(WindowLayout::RightHalf),
+                PixelRect::new(x + 953, y - 1, x + 1929, y + 1046)
+            );
+            assert_eq!(
+                outer(WindowLayout::Maximize),
+                PixelRect::new(x - 7, y - 1, x + 1929, y + 1046)
+            );
+            assert_eq!(
+                outer(WindowLayout::Center),
+                PixelRect::new(x + 503, y + 219, x + 1418, y + 826)
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_windows_can_move_without_resizing() {
+        for layout in [
+            WindowLayout::LeftHalf,
+            WindowLayout::RightHalf,
+            WindowLayout::Maximize,
+        ] {
+            assert!(!allows_layout(layout, 0));
+            assert!(allows_layout(layout, WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0));
+        }
+        assert!(allows_layout(WindowLayout::Center, 0));
+        assert_eq!(
+            centered(WORK, 180, 90),
+            PixelRect::from_xywh(870, 515, 180, 90)
+        );
     }
 
     #[test]

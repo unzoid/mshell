@@ -45,7 +45,8 @@ pub fn default_snippets() -> Vec<Snippet> {
             id: "snip:meeting".into(),
             title: "Meeting Notes Header".into(),
             keyword: "!meet".into(),
-            content: "# Meeting Notes — {date}\n\n## Attendees\n- \n\n## Action Items\n- [ ] ".into(),
+            content: "# Meeting Notes — {date}\n\n## Attendees\n- \n\n## Action Items\n- [ ] "
+                .into(),
         },
         Snippet {
             id: "snip:quote".into(),
@@ -100,8 +101,8 @@ pub fn search_snippets<'a>(snippets: &'a [Snippet], query: &str) -> Vec<(i32, us
         .iter()
         .enumerate()
         .filter_map(|(i, s)| {
-            let kw_exact = (!s.keyword.is_empty() && s.keyword.eq_ignore_ascii_case(q))
-                .then_some(1400);
+            let kw_exact =
+                (!s.keyword.is_empty() && s.keyword.eq_ignore_ascii_case(q)).then_some(1400);
             let kw_prefix = (!s.keyword.is_empty()
                 && s.keyword
                     .to_ascii_lowercase()
@@ -125,12 +126,18 @@ mod tests {
 
     #[test]
     fn expand_replaces_all_dynamic_tokens() {
-        let expanded = expand_snippet("Date:{date} Time:{time} Clip:{clipboard} Id:{uuid}", Some("abc"));
+        let expanded = expand_snippet(
+            "Date:{date} Time:{time} Clip:{clipboard} Id:{uuid}",
+            Some("abc"),
+        );
         assert!(!expanded.contains("{date}"));
         assert!(!expanded.contains("{time}"));
         assert!(expanded.contains("Clip:abc"));
         assert!(!expanded.contains("{uuid}"));
-        assert_eq!(placeholders_in("hi {date} {clipboard}"), vec!["{date}", "{clipboard}"]);
+        assert_eq!(
+            placeholders_in("hi {date} {clipboard}"),
+            vec!["{date}", "{clipboard}"]
+        );
     }
 
     #[test]

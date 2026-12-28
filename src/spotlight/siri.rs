@@ -25,8 +25,8 @@ use uiui_render::{
 
 // Exact measured macOS Tahoe Spotlight & New Siri geometry (logical points).
 pub const PILL_W: f64 = 520.0;
-pub const PILL_H: f64 = 90.0;
-pub const PILL_R: f64 = 45.0;
+pub const PILL_H: f64 = 68.0;
+pub const PILL_R: f64 = 34.0;
 pub const PANEL_GAP: f64 = 11.0;
 
 pub const DEFAULT_PANEL_W: f64 = 520.0;
@@ -119,21 +119,21 @@ pub fn dark_obsidian_material(size: (f64, f64), scale: f64) -> GlassMaterial {
         scale.max(2.0),
     );
     GlassMaterial {
-        blur_radius: 24.0,
-        fill_blur_radius: 30.0,
-        fill_darken_opacity: 0.92,
+        blur_radius: 12.0,
+        fill_blur_radius: 16.0,
+        fill_darken_opacity: 0.27,
         fill_lighten_opacity: 0.0,
-        fill_normal_opacity: 0.55,
+        fill_normal_opacity: 0.16,
         face_white: 1.04,
         face_black: 0.05,
         face_saturation: 1.12,
-        face_max_luminance: 0.34,
+        face_max_luminance: 0.54,
         inner_refraction_amount: -(size.1.min(size.0) * 0.42).min(42.0),
         inner_refraction_height: (size.1.min(size.0) * 0.22).min(18.0),
         outer_refraction_amount: 16.0,
         outer_refraction_height: 14.0,
         outer_refraction_opacity: 0.55,
-        shadow_opacity: 0.86,
+        shadow_opacity: 0.46,
         shadow_radius: 26.0,
         shadow_offset: 12.0,
         shadow_color: rgba(0.0, 0.0, 0.0, 0.84),
@@ -642,7 +642,7 @@ impl SpotlightMotion {
         }
 
         if let Some(start) = self.closing_since {
-            let t = (now - start).as_secs_f64() / 0.140;
+            let t = (now - start).as_secs_f64() / 0.175;
             if t >= 1.0 {
                 self.open_progress = 0.0;
                 self.closing_since = None;
@@ -846,6 +846,7 @@ impl SpotlightGpuLayers {
         &self,
         canvas_w: f64,
         pill_top: f64,
+        panel_y: f64,
         scale: f64,
         motion: &SpotlightMotion,
         siri: &SiriPhase,
@@ -853,7 +854,13 @@ impl SpotlightGpuLayers {
         caret_pos: (f64, f64, f64),
         chat_spinner_pos: Option<(f64, f64, f64, f64)>,
     ) {
-        let open_op = motion.open_progress.clamp(0.0, 1.0);
+        // The lens fades with its contents, and is never gone while it still moves.
+        let comes = motion.opening_since.is_some() || motion.closing_since.is_some();
+        let open_op = if comes {
+            motion.open_progress.clamp(0.003, 1.)
+        } else {
+            motion.open_progress.clamp(0.0, 1.0)
+        };
         if open_op <= 0.002 {
             self.clear();
             return;
@@ -882,11 +889,13 @@ impl SpotlightGpuLayers {
         self.primary_clip.set_frame(primary_rect);
         self.primary_clip.set_corner_radius(pr);
         self.obsidian_top.set_frame(rect(0.0, 0.0, pw, ph));
+        // The dark scrim comes in as the small clear lens opens.
+        let strength = motion.open_progress.clamp(0., 1.) as f32;
         self.obsidian_top.set_contents(Contents::Gradient {
             colors: [
                 // Modulate luminance only. Hue comes from the live backdrop behind the lens.
-                rgba(0.0, 0.0, 0.0, 0.978),
-                rgba(0.0, 0.0, 0.0, 0.18 + 0.02 * chat),
+                rgba(0.0, 0.0, 0.0, 0.20 + 0.778 * strength),
+                rgba(0.0, 0.0, 0.0, 0.08 + 0.12 * chat),
             ],
             start: upoint(0.5, 0.0),
             end: upoint(0.5, 1.0),
@@ -895,7 +904,7 @@ impl SpotlightGpuLayers {
         // Bottom-bright crisp specular rim on primary pill / chat window.
         self.primary_rim.set_shape(primary_rect, pr, 0.29, 0.0);
 
-        // ── Secondary Liquid Glass Panel (11 pt below Search Pill) ──
+        // Secondary Liquid Glass panel, 11 pt inward from the search field.
         let pop = motion.panel_opacity.value.clamp(0.0, 1.0);
         let spw = motion.panel_w.value;
         let sph = motion.panel_h.value;
@@ -908,7 +917,7 @@ impl SpotlightGpuLayers {
             self.panel_root.set_opacity(pop);
             let spr = motion.panel_r.value.clamp(0.0, spw.min(sph) * 0.5);
             let spx = cx - spw * 0.5;
-            let spy = py + ph + PANEL_GAP;
+            let spy = panel_y;
             let panel_rect = rect(spx, spy, spw, sph);
 
             self.panel_glass.set_display_scale(scale);

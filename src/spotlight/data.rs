@@ -25,7 +25,8 @@ use windows::Win32::{
     Graphics::Gdi::BITMAPINFOHEADER,
     System::{
         DataExchange::{
-            CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+            GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+            RegisterClipboardFormatW,
         },
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_UNICODETEXT},
@@ -531,7 +532,10 @@ pub struct ClipboardItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchResultKind {
-    Calculator { expr: String, value: String },
+    Calculator {
+        expr: String,
+        value: String,
+    },
     App(usize),
     File(usize),
     PathEntry(PathBuf),
@@ -541,11 +545,20 @@ pub enum SearchResultKind {
     #[allow(dead_code)]
     Process(u32),
     Snippet(String),
-    Quicklink { id: String, url: String, custom: bool },
+    Quicklink {
+        id: String,
+        url: String,
+        custom: bool,
+    },
     DirectUrl(String),
-    Emoji { glyph: String, name: String },
+    Emoji {
+        glyph: String,
+        name: String,
+    },
     ShellCommand(String),
-    FallbackSearch { url: String },
+    FallbackSearch {
+        url: String,
+    },
     AskSiri(String),
 }
 
@@ -588,8 +601,15 @@ pub enum ContextTarget {
     #[allow(dead_code)]
     Process(u32),
     Snippet(String),
-    Quicklink { id: String, url: String, custom: bool },
-    Emoji { glyph: String, name: String },
+    Quicklink {
+        id: String,
+        url: String,
+        custom: bool,
+    },
+    Emoji {
+        glyph: String,
+        name: String,
+    },
     Calculator(CalcResult),
     ShellCommand(String),
     DirectUrl(String),
@@ -836,14 +856,12 @@ impl SpotlightData {
             if state.snippets.is_none() {
                 state.snippets = Some(snippets.clone());
             }
+            // The clipboard lives in `dq`; the saved copy is only rebuilt when writing.
+            state.clipboard = Vec::new();
             (dq, max_id)
         };
 
-        let scan_rx = if demo {
-            None
-        } else {
-            Some(spawn_full_scan())
-        };
+        let scan_rx = if demo { None } else { Some(spawn_full_scan()) };
 
         let mut this = Self {
             demo,
@@ -981,6 +999,7 @@ impl SpotlightData {
             .cloned()
             .collect();
         let _ = self.state.save_to(&path);
+        self.state.clipboard = Vec::new();
     }
 
     fn sync_clipboard_to_state(&mut self) {
@@ -1087,11 +1106,7 @@ impl SpotlightData {
         self.clipboard_filtered(ClipboardFilter::All, query)
     }
 
-    pub fn clipboard_filtered(
-        &self,
-        filter: ClipboardFilter,
-        query: &str,
-    ) -> Vec<&ClipboardItem> {
+    pub fn clipboard_filtered(&self, filter: ClipboardFilter, query: &str) -> Vec<&ClipboardItem> {
         let q = query.trim();
         let filtered = self.clipboard.iter().filter(|item| filter.matches(item));
         if q.is_empty() {
@@ -1175,16 +1190,20 @@ impl SpotlightData {
     }
 
     pub fn is_pinned(&self, item_id: &str) -> bool {
-        if let Some(clip_id) = item_id.strip_prefix("clip:").and_then(|s| s.parse::<u64>().ok()) {
-            return self
-                .clipboard_by_id(clip_id)
-                .is_some_and(|c| c.pinned);
+        if let Some(clip_id) = item_id
+            .strip_prefix("clip:")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            return self.clipboard_by_id(clip_id).is_some_and(|c| c.pinned);
         }
         self.state.is_pinned(item_id)
     }
 
     pub fn toggle_pin(&mut self, item_id: &str) -> bool {
-        if let Some(clip_id) = item_id.strip_prefix("clip:").and_then(|s| s.parse::<u64>().ok()) {
+        if let Some(clip_id) = item_id
+            .strip_prefix("clip:")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
             return self.toggle_clipboard_pin(clip_id).unwrap_or(false);
         }
         let now_pinned = self.state.toggle_pin(item_id);
@@ -1197,7 +1216,9 @@ impl SpotlightData {
         if trimmed.is_empty() {
             self.state.quick_keys.remove(item_id);
         } else {
-            self.state.quick_keys.insert(item_id.to_string(), trimmed.clone());
+            self.state
+                .quick_keys
+                .insert(item_id.to_string(), trimmed.clone());
         }
         if let Some(act) = self.actions.iter_mut().find(|a| a.id == item_id) {
             act.quick_key = (!trimmed.is_empty()).then_some(trimmed.clone());
@@ -1214,7 +1235,10 @@ impl SpotlightData {
     }
 
     pub fn create_snippet(&mut self, title: String, keyword: String, content: String) -> Snippet {
-        let id = format!("snip:user:{}", calculator::unix_now_secs() ^ calculator::fresh_entropy_seed());
+        let id = format!(
+            "snip:user:{}",
+            calculator::unix_now_secs() ^ calculator::fresh_entropy_seed()
+        );
         let snip = Snippet {
             id,
             title: title.trim().to_string(),
@@ -1264,7 +1288,10 @@ impl SpotlightData {
         if !url.contains("://") && !url.is_empty() {
             url = format!("https://{url}");
         }
-        let id = format!("ql:user:{}", calculator::unix_now_secs() ^ calculator::fresh_entropy_seed());
+        let id = format!(
+            "ql:user:{}",
+            calculator::unix_now_secs() ^ calculator::fresh_entropy_seed()
+        );
         let ql = Quicklink {
             id,
             name: name.trim().to_string(),
@@ -1313,10 +1340,7 @@ impl SpotlightData {
             .apps
             .iter()
             .filter_map(|app| {
-                let qk_bonus = app
-                    .quick_key
-                    .as_deref()
-                    .and_then(|k| quick_key_score(k, q));
+                let qk_bonus = app.quick_key.as_deref().and_then(|k| quick_key_score(k, q));
                 let s = qk_bonus
                     .or_else(|| fuzzy_score(q, &app.name))
                     .or_else(|| fuzzy_score(q, &app.category).map(|v| v - 80))?;
@@ -1387,10 +1411,7 @@ impl SpotlightData {
             .actions
             .iter()
             .filter_map(|act| {
-                let qk_bonus = act
-                    .quick_key
-                    .as_deref()
-                    .and_then(|k| quick_key_score(k, q));
+                let qk_bonus = act.quick_key.as_deref().and_then(|k| quick_key_score(k, q));
                 let s = qk_bonus
                     .or_else(|| fuzzy_score(q, &act.title))
                     .or_else(|| fuzzy_score(q, &act.keywords).map(|v| v - 20))
@@ -1436,7 +1457,10 @@ impl SpotlightData {
                 Some((s, p))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.memory_bytes.cmp(&a.1.memory_bytes)));
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.memory_bytes.cmp(&a.1.memory_bytes))
+        });
         scored.into_iter().map(|(_, p)| p).collect()
     }
 
@@ -1479,7 +1503,8 @@ impl SpotlightData {
                     calc: None,
                     primary_action_label: "Open",
                 });
-            } else if let Some((i, act)) = self.actions.iter().enumerate().find(|(_, a)| &a.id == id)
+            } else if let Some((i, act)) =
+                self.actions.iter().enumerate().find(|(_, a)| &a.id == id)
             {
                 out.push(SearchResult {
                     item_id: act.id.clone(),
@@ -1566,7 +1591,10 @@ impl SpotlightData {
     pub fn is_path_query(query: &str) -> bool {
         let q = query.trim();
         let bytes = q.as_bytes();
-        (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
             || q.starts_with("~\\")
             || q.starts_with("~/")
             || q == "~"
@@ -1584,7 +1612,11 @@ impl SpotlightData {
         let mut list = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
                 continue;
             };
             if !prefix.is_empty() && fuzzy_score(&prefix, &name).is_none() {
@@ -1638,7 +1670,11 @@ impl SpotlightData {
             score_b
                 .cmp(&score_a)
                 .then_with(|| b.is_dir.cmp(&a.is_dir))
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
         });
         list.truncate(MAX_PATH_ENTRIES);
         Some(list)
@@ -1762,8 +1798,9 @@ impl SpotlightData {
         {
             let icon_key = match (calc.color_rgb, calc.kind) {
                 (Some(rgb), _) => IconKey::Color(rgb),
-                (_, CalcKind::DateTime | CalcKind::Timezone | CalcKind::Timestamp) =>
-                    IconKey::SystemApp(AppIcon::Clock),
+                (_, CalcKind::DateTime | CalcKind::Timezone | CalcKind::Timestamp) => {
+                    IconKey::SystemApp(AppIcon::Clock)
+                }
                 (_, CalcKind::Utility) => IconKey::Glyph(SystemGlyph::Actions),
                 _ => IconKey::SystemApp(AppIcon::Calculator),
             };
@@ -1848,14 +1885,11 @@ impl SpotlightData {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, app)| {
-                    let qk = app
-                        .quick_key
-                        .as_deref()
-                        .and_then(|k| quick_key_score(k, q));
+                    let qk = app.quick_key.as_deref().and_then(|k| quick_key_score(k, q));
                     let s = qk.or_else(|| fuzzy_score(q, &app.name))?;
                     let pinned = self.is_pinned(&app.id);
-                    let boost = self.state.frecency_bonus(&app.id, q, now)
-                        + if pinned { 110 } else { 0 };
+                    let boost =
+                        self.state.frecency_bonus(&app.id, q, now) + if pinned { 110 } else { 0 };
                     Some(SearchResult {
                         item_id: app.id.clone(),
                         kind: SearchResultKind::App(i),
@@ -1924,22 +1958,23 @@ impl SpotlightData {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, act)| {
-                    let qk = act
-                        .quick_key
-                        .as_deref()
-                        .and_then(|k| quick_key_score(k, q));
+                    let qk = act.quick_key.as_deref().and_then(|k| quick_key_score(k, q));
                     let s = qk
                         .or_else(|| fuzzy_score(q, &act.title))
                         .or_else(|| fuzzy_score(q, &act.keywords).map(|v| v - 25))
                         .or_else(|| fuzzy_score(q, &act.subtitle).map(|v| v - 60))?;
                     let pinned = self.is_pinned(&act.id);
-                    let boost = self.state.frecency_bonus(&act.id, q, now)
-                        + if pinned { 100 } else { 0 };
+                    let boost =
+                        self.state.frecency_bonus(&act.id, q, now) + if pinned { 100 } else { 0 };
                     Some(SearchResult {
                         item_id: act.id.clone(),
                         kind: SearchResultKind::Action(i),
                         title: act.title.clone(),
-                        subtitle: format!("{} · {}", act.section, act.subtitle),
+                        subtitle: if act.subtitle.starts_with(act.section) {
+                            act.subtitle.clone()
+                        } else {
+                            format!("{} · {}", act.section, act.subtitle)
+                        },
                         icon: act.icon,
                         icon_key: act.icon_key.clone(),
                         path: None,
@@ -2037,8 +2072,8 @@ impl SpotlightData {
                 .filter_map(|(i, file)| {
                     let s = fuzzy_score(q, &file.name)?;
                     let pinned = self.is_pinned(&file.id);
-                    let boost = self.state.frecency_bonus(&file.id, q, now)
-                        + if pinned { 90 } else { 0 };
+                    let boost =
+                        self.state.frecency_bonus(&file.id, q, now) + if pinned { 90 } else { 0 };
                     Some(SearchResult {
                         item_id: file.id.clone(),
                         kind: SearchResultKind::File(i),
@@ -2150,7 +2185,13 @@ impl SpotlightData {
             let top = results.iter().find(|r| !r.is_fallback)?;
             match &top.kind {
                 SearchResultKind::Calculator { value, .. } => {
-                    let short: String = value.lines().next().unwrap_or(value).chars().take(36).collect();
+                    let short: String = value
+                        .lines()
+                        .next()
+                        .unwrap_or(value)
+                        .chars()
+                        .take(36)
+                        .collect();
                     return Some(Autocomplete {
                         suffix: format!(" = {short}"),
                         is_siri: false,
@@ -2160,12 +2201,7 @@ impl SpotlightData {
                     });
                 }
                 SearchResultKind::App(_) => {
-                    let tail = prefix_remainder(&top.title, q);
-                    let suffix = if tail.is_empty() {
-                        " — Open".to_string()
-                    } else {
-                        format!("{tail} — Open")
-                    };
+                    let suffix = completion(&top.title, q, "Open");
                     return Some(Autocomplete {
                         suffix,
                         is_siri: false,
@@ -2175,12 +2211,7 @@ impl SpotlightData {
                     });
                 }
                 SearchResultKind::Action(_) => {
-                    let tail = prefix_remainder(&top.title, q);
-                    let suffix = if tail.is_empty() {
-                        " — Run".to_string()
-                    } else {
-                        format!("{tail} — Run")
-                    };
+                    let suffix = completion(&top.title, q, top.primary_action_label);
                     return Some(Autocomplete {
                         suffix,
                         is_siri: false,
@@ -2198,7 +2229,9 @@ impl SpotlightData {
                         top_path: top.path.clone(),
                     });
                 }
-                SearchResultKind::Clipboard(_) | SearchResultKind::Snippet(_) | SearchResultKind::Emoji { .. } => {
+                SearchResultKind::Clipboard(_)
+                | SearchResultKind::Snippet(_)
+                | SearchResultKind::Emoji { .. } => {
                     return Some(Autocomplete {
                         suffix: " — Paste".into(),
                         is_siri: false,
@@ -2294,13 +2327,16 @@ impl SpotlightData {
                     if let Some(ql) = self.quicklinks.iter().find(|x| &x.id == id)
                         && !ql.keyword.is_empty()
                         && ql.url_template.contains("{query}")
-                        && !q.to_ascii_lowercase().starts_with(&format!("{} ", ql.keyword.to_ascii_lowercase()))
+                        && !q
+                            .to_ascii_lowercase()
+                            .starts_with(&format!("{} ", ql.keyword.to_ascii_lowercase()))
                     {
                         return Some(format!("{} ", ql.keyword));
                     }
                 }
                 SearchResultKind::App(_) | SearchResultKind::Action(_)
-                    if starts_with_ignore_ascii_case(&sel.title, q) && sel.title.len() > q.len() =>
+                    if starts_with_ignore_ascii_case(&sel.title, q)
+                        && sel.title.len() > q.len() =>
                 {
                     return Some(sel.title.clone());
                 }
@@ -2377,7 +2413,11 @@ impl SpotlightData {
                     ContextActionId::TogglePin,
                     if pinned { "Unpin" } else { "Pin to Top" },
                     Some("Ctrl+P"),
-                    glyph(if pinned { SystemGlyph::Unpin } else { SystemGlyph::Pin }),
+                    glyph(if pinned {
+                        SystemGlyph::Unpin
+                    } else {
+                        SystemGlyph::Pin
+                    }),
                     false,
                     false,
                     None,
@@ -2539,7 +2579,11 @@ impl SpotlightData {
                     ContextActionId::TogglePin,
                     if pinned { "Unpin" } else { "Pin to Top" },
                     Some("Ctrl+P"),
-                    glyph(if pinned { SystemGlyph::Unpin } else { SystemGlyph::Pin }),
+                    glyph(if pinned {
+                        SystemGlyph::Unpin
+                    } else {
+                        SystemGlyph::Pin
+                    }),
                     false,
                     false,
                     None,
@@ -2576,7 +2620,11 @@ impl SpotlightData {
                             ContextActionId::TogglePin,
                             if pinned { "Unpin" } else { "Pin to Top" },
                             Some("Ctrl+P"),
-                            glyph(if pinned { SystemGlyph::Unpin } else { SystemGlyph::Pin }),
+                            glyph(if pinned {
+                                SystemGlyph::Unpin
+                            } else {
+                                SystemGlyph::Pin
+                            }),
                             false,
                             false,
                             None,
@@ -2921,7 +2969,11 @@ impl SpotlightData {
                         ContextActionId::TogglePin,
                         if pinned { "Unpin" } else { "Pin to Top" },
                         Some("Ctrl+P"),
-                        glyph(if pinned { SystemGlyph::Unpin } else { SystemGlyph::Pin }),
+                        glyph(if pinned {
+                            SystemGlyph::Unpin
+                        } else {
+                            SystemGlyph::Pin
+                        }),
                         false,
                         false,
                         None,
@@ -2972,7 +3024,11 @@ impl SpotlightData {
                         ContextActionId::TogglePin,
                         if pinned { "Unpin" } else { "Pin to Top" },
                         Some("Ctrl+P"),
-                        glyph(if pinned { SystemGlyph::Unpin } else { SystemGlyph::Pin }),
+                        glyph(if pinned {
+                            SystemGlyph::Unpin
+                        } else {
+                            SystemGlyph::Pin
+                        }),
                         false,
                         false,
                         None,
@@ -3083,7 +3139,11 @@ impl SpotlightData {
                         ContextActionId::TogglePin,
                         if pinned { "Unpin" } else { "Pin to Top" },
                         Some("Ctrl+P"),
-                        glyph(if pinned { SystemGlyph::Unpin } else { SystemGlyph::Pin }),
+                        glyph(if pinned {
+                            SystemGlyph::Unpin
+                        } else {
+                            SystemGlyph::Pin
+                        }),
                         false,
                         false,
                         None,
@@ -3413,7 +3473,9 @@ impl SpotlightData {
                     let keyword = values.get(1).cloned().unwrap_or_default();
                     let content = values.get(2).cloned().unwrap_or_default();
                     if title.trim().is_empty() || content.is_empty() {
-                        return ExecOutcome::Notice("Snippet title and content are required".into());
+                        return ExecOutcome::Notice(
+                            "Snippet title and content are required".into(),
+                        );
                     }
                     let s = self.create_snippet(title, keyword, content);
                     ExecOutcome::Refresh(Some(format!("Created snippet \"{}\"", s.title)))
@@ -3857,7 +3919,8 @@ impl SpotlightData {
                 let Some(snip) = self.snippets.iter().find(|s| s.id == id).cloned() else {
                     return ExecOutcome::Notice("Snippet not found".into());
                 };
-                let expanded = snippets::expand_snippet(&snip.content, self.latest_clipboard_text());
+                let expanded =
+                    snippets::expand_snippet(&snip.content, self.latest_clipboard_text());
                 if !self.demo {
                     let _ = win_ops::paste_text_to_window(previous_foreground_hwnd(), &expanded);
                 }
@@ -3868,7 +3931,8 @@ impl SpotlightData {
                 let Some(snip) = self.snippets.iter().find(|s| s.id == id).cloned() else {
                     return ExecOutcome::Notice("Snippet not found".into());
                 };
-                let expanded = snippets::expand_snippet(&snip.content, self.latest_clipboard_text());
+                let expanded =
+                    snippets::expand_snippet(&snip.content, self.latest_clipboard_text());
                 if !self.demo {
                     let _ = Self::copy_text_to_clipboard(&expanded);
                 }
@@ -4016,7 +4080,6 @@ impl SpotlightData {
                     "Saved quick key".into()
                 }))
             }
-
             _ => ExecOutcome::Refresh(None),
         }
     }
@@ -4136,8 +4199,10 @@ impl SpotlightData {
                 }
             }
             ActionTarget::OpenSubview(sub) => {
-                if matches!(sub, SpotlightSubview::OpenWindows | SpotlightSubview::RunningProcesses)
-                {
+                if matches!(
+                    sub,
+                    SpotlightSubview::OpenWindows | SpotlightSubview::RunningProcesses
+                ) {
                     self.trigger_live_refresh();
                 }
                 ExecOutcome::OpenSubview(sub)
@@ -4215,7 +4280,10 @@ impl SpotlightData {
             }
             ClipboardKind::Url => {
                 metadata.push(("Type", "Link".into()));
-                metadata.push(("Length", format!("{} chars", item.copy_text.chars().count())));
+                metadata.push((
+                    "Length",
+                    format!("{} chars", item.copy_text.chars().count()),
+                ));
                 (
                     IconKey::Glyph(SystemGlyph::Link),
                     None,
@@ -4266,12 +4334,10 @@ impl SpotlightData {
                     .unwrap_or_default();
                 Some(self.build_path_preview(&path, &id))
             }
-            ContextTarget::FileIndex(idx) => {
-                self.files.get(idx).map(|f| self.preview_for_file(f))
-            }
-            ContextTarget::Clipboard(id) => {
-                self.clipboard_by_id(id).map(|c| self.preview_for_clipboard(c))
-            }
+            ContextTarget::FileIndex(idx) => self.files.get(idx).map(|f| self.preview_for_file(f)),
+            ContextTarget::Clipboard(id) => self
+                .clipboard_by_id(id)
+                .map(|c| self.preview_for_clipboard(c)),
             ContextTarget::Snippet(id) => {
                 let snip = self.snippets.iter().find(|s| s.id == id)?;
                 let ph = snippets::placeholders_in(&snip.content);
@@ -4330,7 +4396,12 @@ impl SpotlightData {
                     ("PID", w.pid.to_string()),
                     (
                         "State",
-                        if w.is_minimized { "Minimized" } else { "Visible" }.into(),
+                        if w.is_minimized {
+                            "Minimized"
+                        } else {
+                            "Visible"
+                        }
+                        .into(),
                     ),
                 ];
                 if let Some(p) = &w.exe_path {
@@ -4394,7 +4465,9 @@ impl SpotlightData {
             }
             ContextTarget::Quicklink { id, url, custom } => {
                 let ql = self.quicklinks.iter().find(|q| q.id == id);
-                let title = ql.map(|q| q.name.clone()).unwrap_or_else(|| "Quicklink".into());
+                let title = ql
+                    .map(|q| q.name.clone())
+                    .unwrap_or_else(|| "Quicklink".into());
                 let mut meta = vec![
                     ("URL", url.clone()),
                     ("Type", if custom { "Custom" } else { "Built-in" }.into()),
@@ -4543,6 +4616,17 @@ fn quick_key_score(quick_key: &str, query: &str) -> Option<i32> {
         Some(900)
     } else {
         None
+    }
+}
+
+/// What follows the typed text: the rest of the title and what Return does. A
+/// title that starts differently is named in full, as "ter — Open" says nothing.
+fn completion(title: &str, query: &str, action: &str) -> String {
+    let tail = prefix_remainder(title, query);
+    if tail.is_empty() && !title.eq_ignore_ascii_case(query) {
+        format!(" — {title}")
+    } else {
+        format!("{tail} — {action}")
     }
 }
 
@@ -4968,21 +5052,6 @@ fn relative_time_label(time: SystemTime) -> String {
 // Live Windows Clipboard Capture
 // ---------------------------------------------------------------------------
 
-struct ClipboardGuard;
-impl ClipboardGuard {
-    fn open() -> Option<Self> {
-        unsafe { OpenClipboard(None).ok()? };
-        Some(Self)
-    }
-}
-impl Drop for ClipboardGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseClipboard();
-        }
-    }
-}
-
 fn foreground_source_info() -> (String, String, Option<PathBuf>) {
     let hwnd = unsafe { GetForegroundWindow() };
     if !hwnd.0.is_null()
@@ -5038,8 +5107,32 @@ fn current_clock_short() -> String {
     format!("{h}:{:02} {suffix}", t.wMinute)
 }
 
+/// Password managers ask that nobody keeps what they copy, in one of these two ways.
+fn is_private_copy() -> bool {
+    let format = |name| unsafe { RegisterClipboardFormatW(name) };
+    let hides = format(windows::core::w!(
+        "ExcludeClipboardContentFromMonitorProcessing"
+    ));
+    if unsafe { IsClipboardFormatAvailable(hides) }.is_ok() {
+        return true;
+    }
+    let allows = format(windows::core::w!("CanIncludeInClipboardHistory"));
+    unsafe {
+        GetClipboardData(allows).is_ok_and(|own| {
+            let memory = HGLOBAL(own.0);
+            let says = GlobalLock(memory) as *const u32;
+            let no = !says.is_null() && GlobalSize(memory) >= 4 && says.read_unaligned() == 0;
+            let _ = GlobalUnlock(memory);
+            no
+        })
+    }
+}
+
 fn capture_from_system_clipboard(id: u64) -> Option<ClipboardItem> {
-    let _guard = ClipboardGuard::open()?;
+    let _guard = win_ops::ClipboardGuard::open()?;
+    if is_private_copy() {
+        return None;
+    }
     let (source_app, source_badge, source_exe) = foreground_source_info();
     let now_str = current_clock_short();
 
@@ -5050,17 +5143,9 @@ fn capture_from_system_clipboard(id: u64) -> Option<ClipboardItem> {
         if !ptr.is_null() {
             let max_u16 = unsafe { GlobalSize(hglobal) } / 2;
             let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, max_u16) };
-            let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            let mut text = String::from_utf16_lossy(&slice[..nul]);
+            let text = decode_clipboard_text(slice);
             unsafe {
                 let _ = GlobalUnlock(hglobal);
-            }
-            if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-                let mut end = MAX_CLIPBOARD_TEXT_BYTES;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
             }
             let trimmed = text.trim();
             if !trimmed.is_empty() {
@@ -5135,6 +5220,22 @@ fn capture_from_system_clipboard(id: u64) -> Option<ClipboardItem> {
     }
 
     None
+}
+
+/// Decodes a clipboard `CF_UNICODETEXT` buffer, reading no further than the stored limit
+/// so a huge copy never lands in the heap.
+fn decode_clipboard_text(units: &[u16]) -> String {
+    let head = &units[..units.len().min(MAX_CLIPBOARD_TEXT_BYTES + 2)];
+    let nul = head.iter().position(|&c| c == 0).unwrap_or(head.len());
+    let mut text = String::from_utf16_lossy(&head[..nul]);
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        let mut end = MAX_CLIPBOARD_TEXT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 fn decode_dib_thumbnail(bytes: &[u8]) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
@@ -5638,7 +5739,8 @@ fn default_actions() -> Vec<ActionEntry> {
         ),
     ];
 
-    for &(id, section, title, subtitle, keywords, icon, ref icon_key, target, destructive) in fixed {
+    for &(id, section, title, subtitle, keywords, icon, ref icon_key, target, destructive) in fixed
+    {
         actions.push(ActionEntry {
             id: id.into(),
             section,
@@ -5663,18 +5765,90 @@ fn default_actions() -> Vec<ActionEntry> {
 
 fn sample_apps() -> Vec<AppEntry> {
     let rows = [
-        ("Microsoft Store", "Windows App · Applications", "Suggestions", AppIcon::Store, Some("Search Store")),
-        ("Settings", "Windows App · Utilities", "Suggestions", AppIcon::Settings, Some("Search Settings")),
-        ("Windows Terminal", "Application · Developer Tools", "Suggestions", AppIcon::Terminal, None),
-        ("Visual Studio Code", "Application · Developer Tools", "Suggestions", AppIcon::Code, Some("Search Code")),
-        ("Microsoft Edge", "Application · Internet", "Suggestions", AppIcon::Browser, Some("Search Web")),
-        ("Notepad", "Windows App · Productivity", "Productivity", AppIcon::Notes, None),
-        ("Clock", "Windows App · Utilities", "Utilities", AppIcon::Clock, None),
-        ("Calculator", "Windows App · Utilities", "Utilities", AppIcon::Calculator, None),
-        ("File Explorer", "Application · Utilities", "Utilities", AppIcon::Finder, None),
-        ("Photos", "Windows App · Creativity", "Creativity", AppIcon::Photos, None),
-        ("Snipping Tool", "Windows App · Utilities", "Utilities", AppIcon::Screenshot, None),
-        ("Task Manager", "Application · Utilities", "Utilities", AppIcon::TaskManager, None),
+        (
+            "Microsoft Store",
+            "Windows App · Applications",
+            "Suggestions",
+            AppIcon::Store,
+            Some("Search Store"),
+        ),
+        (
+            "Settings",
+            "Windows App · Utilities",
+            "Suggestions",
+            AppIcon::Settings,
+            Some("Search Settings"),
+        ),
+        (
+            "Windows Terminal",
+            "Application · Developer Tools",
+            "Suggestions",
+            AppIcon::Terminal,
+            None,
+        ),
+        (
+            "Visual Studio Code",
+            "Application · Developer Tools",
+            "Suggestions",
+            AppIcon::Code,
+            Some("Search Code"),
+        ),
+        (
+            "Microsoft Edge",
+            "Application · Internet",
+            "Suggestions",
+            AppIcon::Browser,
+            Some("Search Web"),
+        ),
+        (
+            "Notepad",
+            "Windows App · Productivity",
+            "Productivity",
+            AppIcon::Notes,
+            None,
+        ),
+        (
+            "Clock",
+            "Windows App · Utilities",
+            "Utilities",
+            AppIcon::Clock,
+            None,
+        ),
+        (
+            "Calculator",
+            "Windows App · Utilities",
+            "Utilities",
+            AppIcon::Calculator,
+            None,
+        ),
+        (
+            "File Explorer",
+            "Application · Utilities",
+            "Utilities",
+            AppIcon::Finder,
+            None,
+        ),
+        (
+            "Photos",
+            "Windows App · Creativity",
+            "Creativity",
+            AppIcon::Photos,
+            None,
+        ),
+        (
+            "Snipping Tool",
+            "Windows App · Utilities",
+            "Utilities",
+            AppIcon::Screenshot,
+            None,
+        ),
+        (
+            "Task Manager",
+            "Application · Utilities",
+            "Utilities",
+            AppIcon::TaskManager,
+            None,
+        ),
     ];
     rows.into_iter()
         .map(|(name, subtitle, category, icon, hint)| AppEntry {
@@ -5708,7 +5882,11 @@ fn sample_files() -> Vec<FileEntry> {
         .into_iter()
         .enumerate()
         .map(|(i, (name, parent))| {
-            let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("").to_ascii_lowercase();
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e)
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let (kind, badge) = classify_file(&ext, false);
             FileEntry {
                 id: format!("sample-file-{i}"),
@@ -5719,10 +5897,7 @@ fn sample_files() -> Vec<FileEntry> {
                 path: None,
                 kind,
                 badge,
-                icon_key: IconKey::FileType {
-                    ext,
-                    is_dir: false,
-                },
+                icon_key: IconKey::FileType { ext, is_dir: false },
                 preview: None,
             }
         })
@@ -5781,6 +5956,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clipboard_text_decode_stops_at_the_stored_limit() {
+        let long: Vec<u16> = "a"
+            .repeat(MAX_CLIPBOARD_TEXT_BYTES * 4)
+            .encode_utf16()
+            .collect();
+        assert_eq!(decode_clipboard_text(&long).len(), MAX_CLIPBOARD_TEXT_BYTES);
+
+        let mut terminated = vec![b'o' as u16, b'k' as u16, 0];
+        terminated.extend(std::iter::repeat_n(
+            b'x' as u16,
+            MAX_CLIPBOARD_TEXT_BYTES + 10,
+        ));
+        assert_eq!(decode_clipboard_text(&terminated), "ok");
+
+        // A surrogate pair across the byte limit must decode like the full text then truncate.
+        let mut edge: Vec<u16> =
+            std::iter::repeat_n(b'a' as u16, MAX_CLIPBOARD_TEXT_BYTES - 1).collect();
+        edge.extend("🚀b".encode_utf16());
+        let mut expected = String::from_utf16_lossy(&edge);
+        let mut end = MAX_CLIPBOARD_TEXT_BYTES;
+        while !expected.is_char_boundary(end) {
+            end -= 1;
+        }
+        expected.truncate(end);
+        assert_eq!(decode_clipboard_text(&edge), expected);
+    }
+
+    #[test]
+    fn clipboard_state_keeps_one_copy_and_still_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("spotlight_state.json");
+        let mut state = PersistedState::default();
+        state.clipboard.push(PersistedClipboardItem {
+            id: 5,
+            title: "Saved clip".into(),
+            kind_tag: "text".into(),
+            color_rgb: None,
+            copy_text: "saved clip body".into(),
+            source_app: "App".into(),
+            source_badge: "AP".into(),
+            timestamp_label: "1:00 PM".into(),
+            pinned: true,
+        });
+        state.save_to(&state_file).unwrap();
+
+        let mut data = SpotlightData::new_with_state_path(false, state_file.clone());
+        assert!(data.state.clipboard.is_empty());
+        assert_eq!(
+            data.clipboard_by_id(5).map(|c| c.copy_text.as_str()),
+            Some("saved clip body")
+        );
+
+        data.toggle_pin("act:dark");
+        assert!(data.state.clipboard.is_empty());
+        let saved = PersistedState::load_from(&state_file).unwrap();
+        assert!(
+            saved
+                .clipboard
+                .iter()
+                .any(|c| c.id == 5 && c.copy_text == "saved clip body")
+        );
+    }
+
+    #[test]
     fn math_parser_evaluates_expressions_and_ignores_plain_numbers() {
         assert_eq!(eval_math("2+2").as_deref(), Some("4"));
         assert_eq!(eval_math("1920/16*9").as_deref(), Some("1080"));
@@ -5809,7 +6048,11 @@ mod tests {
     fn no_demo_toast_or_macos_sample_stubs_in_actions() {
         let actions = default_actions();
         assert!(actions.iter().any(|a| a.section == "Window Management"));
-        assert!(actions.iter().any(|a| a.id == "act:empty_bin" && a.destructive && a.needs_confirm));
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.id == "act:empty_bin" && a.destructive && a.needs_confirm)
+        );
         assert!(actions.iter().any(|a| a.id == "act:emoji"));
         assert!(!actions.iter().any(|a| a.section == "BetterDisplay"));
     }
@@ -5833,7 +6076,12 @@ mod tests {
         let reloaded = SpotlightData::new_with_state_path(false, state_file);
         assert_eq!(reloaded.quick_key_for("act:dark"), Some("dm"));
         assert!(reloaded.is_pinned("act:dark"));
-        assert!(reloaded.pinned_items().iter().any(|p| p.item_id == "act:dark"));
+        assert!(
+            reloaded
+                .pinned_items()
+                .iter()
+                .any(|p| p.item_id == "act:dark")
+        );
     }
 
     #[test]
@@ -5856,7 +6104,11 @@ mod tests {
         let unknown = data.search("quantum entanglement explanation", SearchFilter::All);
         assert!(unknown.iter().all(|r| r.is_fallback));
         assert!(data.should_show_ask_siri_pill("quantum entanglement explanation", &unknown));
-        assert!(data.autocomplete("quantum entanglement explanation", &unknown).unwrap().is_siri);
+        assert!(
+            data.autocomplete("quantum entanglement explanation", &unknown)
+                .unwrap()
+                .is_siri
+        );
     }
 
     #[test]
@@ -5864,16 +6116,34 @@ mod tests {
         let mut data = SpotlightData::new(true);
 
         let clip_actions = data.context_actions(&ContextTarget::Clipboard(2));
-        assert!(clip_actions.iter().any(|a| a.id == ContextActionId::PasteToActiveApp));
-        assert!(clip_actions.iter().any(|a| a.id == ContextActionId::CopyColorHex));
+        assert!(
+            clip_actions
+                .iter()
+                .any(|a| a.id == ContextActionId::PasteToActiveApp)
+        );
+        assert!(
+            clip_actions
+                .iter()
+                .any(|a| a.id == ContextActionId::CopyColorHex)
+        );
         let clip_prev = data.preview_for(&ContextTarget::Clipboard(2)).unwrap();
         assert_eq!(clip_prev.color_rgb, Some([10, 132, 255]));
 
         let snip = data.create_snippet("Hello".into(), "!hi".into(), "Hi {date}".into());
         let snip_actions = data.context_actions(&ContextTarget::Snippet(snip.id.clone()));
-        assert!(snip_actions.iter().any(|a| a.id == ContextActionId::PasteSnippet));
-        assert!(snip_actions.iter().any(|a| a.id == ContextActionId::DeleteSnippet && a.needs_confirm));
-        let snip_prev = data.preview_for(&ContextTarget::Snippet(snip.id.clone())).unwrap();
+        assert!(
+            snip_actions
+                .iter()
+                .any(|a| a.id == ContextActionId::PasteSnippet)
+        );
+        assert!(
+            snip_actions
+                .iter()
+                .any(|a| a.id == ContextActionId::DeleteSnippet && a.needs_confirm)
+        );
+        let snip_prev = data
+            .preview_for(&ContextTarget::Snippet(snip.id.clone()))
+            .unwrap();
         assert_eq!(snip_prev.placeholders, vec!["{date}"]);
     }
 
@@ -5894,12 +6164,28 @@ mod tests {
     #[test]
     fn clipboard_filters_and_clear_unpinned_work() {
         let mut data = SpotlightData::new(true);
-        assert_eq!(data.clipboard_filtered(ClipboardFilter::Pinned, "").len(), 1);
-        assert_eq!(data.clipboard_filtered(ClipboardFilter::Colors, "").len(), 1);
+        assert_eq!(
+            data.clipboard_filtered(ClipboardFilter::Pinned, "").len(),
+            1
+        );
+        assert_eq!(
+            data.clipboard_filtered(ClipboardFilter::Colors, "").len(),
+            1
+        );
         assert_eq!(data.clipboard_filtered(ClipboardFilter::Links, "").len(), 1);
 
         let removed = data.clear_unpinned_clipboard();
         assert_eq!(removed, 2);
         assert_eq!(data.clipboard("").len(), 1);
+    }
+
+    #[test]
+    fn a_completion_names_what_opens() {
+        assert_eq!(completion("Terminal", "ter", "Open"), "minal — Open");
+        assert_eq!(completion("Terminal", "terminal", "Open"), " — Open");
+        assert_eq!(
+            completion("Windows Terminal", "ter", "Open"),
+            " — Windows Terminal"
+        );
     }
 }

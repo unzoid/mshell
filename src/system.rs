@@ -34,6 +34,44 @@ use windows::{
 
 pub const UPDATED: u32 = WM_APP + 3;
 
+/// Does something for which the Shell of Windows may run a message loop, on a thread of its own.
+/// Nobody waits for it.
+pub fn aside(does: impl FnOnce() + Send + 'static) {
+    let own = std::thread::Builder::new()
+        .name("aside".into())
+        .spawn(move || {
+            in_apartment(does);
+        });
+    if let Err(err) = own {
+        eprintln!("Could not start a thread: {err}");
+    }
+}
+
+/// The same, and this thread stands still until it is done.
+pub fn beside<T: Send + 'static>(
+    does: impl FnOnce() -> std::result::Result<T, String> + Send + 'static,
+) -> std::result::Result<T, String> {
+    let own = std::thread::Builder::new()
+        .name("beside".into())
+        .spawn(move || in_apartment(does))
+        .map_err(|err| err.to_string())?;
+    own.join().unwrap_or_else(|_| Err("It ended early".into()))
+}
+
+fn in_apartment<T>(does: impl FnOnce() -> T) -> T {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    unsafe {
+        let ready = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let out = does();
+        if ready {
+            CoUninitialize();
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Poll,

@@ -6,6 +6,8 @@ pub mod calculator;
 mod cli;
 pub mod data;
 pub mod emoji;
+#[cfg(test)]
+mod film;
 pub mod icons;
 pub mod persistence;
 pub mod quicklinks;
@@ -15,11 +17,8 @@ pub mod ui;
 pub mod win_ops;
 pub mod window_mgmt;
 
-use crate::{
-    overlay::{FrameSource, StageBelow},
-    stage::Stage,
-};
-use anyhow::{Context as _, Result};
+use crate::overlay::{self, FrameSource, Overlay, StageBelow};
+use anyhow::Result;
 use gpui::{AsyncApp, WindowHandle};
 use std::{
     cell::Cell,
@@ -35,11 +34,9 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::SetFocus,
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP,
-            HWND_TOPMOST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
-            SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CLIPCHILDREN,
-            WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_POPUP,
+            GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SW_HIDE, SW_SHOW,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+            SetWindowPos, ShowWindow,
         },
     },
 };
@@ -96,14 +93,33 @@ pub struct SpotlightAnchor {
     pub width: i32,
     pub height: i32,
     pub scale: f32,
-    /// Logical top Y of the Search Pill / Working Pill / Siri Chat Window inside the overlay.
+    /// Logical distance between the field and the top of the window.
     pub pill_top: f32,
+    /// The size that the field grows from.
+    pub source_width: f32,
+    pub source_height: f32,
+}
+
+impl SpotlightAnchor {
+    /// Where the window goes, in pixels of the screen.
+    pub fn place(&self) -> crate::backdrop::CaptureRect {
+        crate::backdrop::CaptureRect {
+            x: self.screen_x,
+            y: self.screen_y,
+            w: self.width.max(16) as u32,
+            h: self.height.max(16) as u32,
+        }
+    }
+
+    /// Where the field and the results below it begin, in points.
+    pub fn positions(&self, field_h: f64) -> (f64, f64) {
+        let inset = f64::from(self.pill_top);
+        (inset, inset + field_h + siri::PANEL_GAP)
+    }
 }
 
 /// Configuration for creating the Spotlight overlay window.
 pub struct SpotlightConfig {
-    /// True for Desktop mode (`WS_EX_TOPMOST`), false for `--demo` Preview mode (owned non-topmost).
-    pub topmost: bool,
     /// True in `--demo` Preview mode (seeds rich sample apps, files, actions, and clipboard items).
     pub demo: bool,
     /// Initial display scale factor.
@@ -116,11 +132,8 @@ pub struct SpotlightConfig {
     pub on_action: Arc<dyn Fn(SpotlightShellAction) + Send + Sync>,
 }
 
-/// Compute the centered Spotlight overlay bounds inside `(container_x, container_y, container_w, container_h)`
-/// physical pixels (primary monitor in Desktop mode, Preview client rect in `--demo` mode).
-///
-/// Anchors the top edge of the Search Pill / Working Pill / Siri Chat Window at ~19.9% of
-/// container height (clamped cleanly so expanded panels and Preview mode never clip off-screen).
+/// Where Spotlight goes in the given part of the screen, in physical pixels: in the middle, a
+/// little above the center, as on a Mac.
 pub fn overlay_bounds(
     container_x: i32,
     container_y: i32,
@@ -135,26 +148,19 @@ pub fn overlay_bounds(
     let want_w_pt = (MAX_CONTENT_W + 2.0 * MARGIN).min(container_w_pt.max(520.0));
     let want_h_pt = (MAX_CONTENT_H + 2.0 * MARGIN).min(container_h_pt.max(360.0));
 
-    // Anchor pill top near ~19.9% of screen height (190 pt on 956 pt Retina), while ensuring
-    // the full overlay fits inside `container_h_pt` (especially in compact Preview windows).
-    let desired_pill_screen_y_pt = (container_h_pt * 0.199).min(200.0);
-    let max_overlay_top_pt = (container_h_pt - want_h_pt).max(0.0);
-    let overlay_top_pt = (desired_pill_screen_y_pt - MARGIN).clamp(0.0, max_overlay_top_pt);
-    let pill_top =
-        (desired_pill_screen_y_pt - overlay_top_pt).clamp(12.0, (want_h_pt - 260.0).max(12.0));
-
     let width = (want_w_pt * scale).round() as i32;
     let height = (want_h_pt * scale).round() as i32;
-    let screen_x = container_x + ((container_w - width) / 2);
-    let screen_y = container_y + (overlay_top_pt * scale).round() as i32;
+    let above = (0.2 * container_h as f32 - MARGIN * scale).max(0.) as i32;
 
     SpotlightAnchor {
-        screen_x,
-        screen_y,
+        screen_x: container_x + (container_w - width) / 2,
+        screen_y: container_y + above,
         width: width.max(16),
-        height: height.max(16),
+        height: height.min(container_h - above).max(16),
         scale,
-        pill_top,
+        pill_top: MARGIN,
+        source_width: siri::PILL_W as f32 * 0.86,
+        source_height: siri::PILL_H as f32 * 0.9,
     }
 }
 
@@ -174,59 +180,20 @@ pub struct Spotlight {
 }
 
 impl Spotlight {
-    /// Configure and bind the hidden focusable transparent Spotlight GPUI `WindowKind::PopUp`
-    /// pre-opened on `stage`'s single shared `ID3D11Device`, and register its teardown hook.
-    pub fn open(stage: &Stage, config: SpotlightConfig) -> Result<Self> {
-        let app = stage.app();
-        let reserved = stage
-            .take_spotlight_window()
-            .context("Spotlight window was already opened")?;
-        let window = reserved.window;
-        let hwnd = reserved.hwnd;
-        let below = reserved.below;
+    /// Bind the focusable overlay opened alongside the stage.
+    pub fn open(overlay: Overlay<ui::SpotlightView>, config: SpotlightConfig) -> Result<Self> {
+        let Overlay {
+            app,
+            window,
+            hwnd,
+            below,
+            topmost,
+        } = overlay;
         let open_flag = Arc::new(AtomicBool::new(false));
-        let topmost = config.topmost;
-
-        unsafe {
-            // Strip frame/caption borders so client (0, 0) matches window origin 1:1,
-            // while keeping the window focusable and mouse-interactive (NO WS_EX_NOACTIVATE / WS_EX_TRANSPARENT).
-            SetWindowLongPtrW(
-                hwnd,
-                GWL_STYLE,
-                (WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN).0 as isize,
-            );
-            let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            ex &= !(WS_EX_WINDOWEDGE
-                | WS_EX_DLGMODALFRAME
-                | WS_EX_CLIENTEDGE
-                | WS_EX_NOACTIVATE
-                | WS_EX_TRANSPARENT)
-                .0;
-            ex |= WS_EX_TOOLWINDOW.0;
-            if topmost {
-                ex |= WS_EX_TOPMOST.0;
-            } else {
-                ex &= !WS_EX_TOPMOST.0;
-                if !config.owner.0.is_null() {
-                    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, config.owner.0 as isize);
-                }
+        if !topmost && !config.owner.0.is_null() {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, config.owner.0 as isize);
             }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
-            let z = if topmost {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
-            let _ = SetWindowPos(
-                hwnd,
-                Some(z),
-                -32000,
-                -32000,
-                16,
-                16,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            let _ = ShowWindow(hwnd, SW_HIDE);
         }
 
         let open_for_win = open_flag.clone();
@@ -234,12 +201,6 @@ impl Spotlight {
         let action_cb = config.on_action.clone();
         let demo = config.demo;
         let initial_scale = config.scale;
-
-        let _ = app.try_update(|cx| {
-            let _ = window.update(cx, |view, _, _| {
-                view.configure(hwnd, initial_scale, demo, open_for_win, vis_cb, action_cb);
-            });
-        });
 
         let this = Self {
             app,
@@ -252,14 +213,20 @@ impl Spotlight {
             on_visibility: config.on_visibility,
             cleaned: Rc::new(Cell::new(false)),
         };
-        SPOTLIGHT_HWND.store(hwnd.0 as isize, Ordering::Release);
 
-        // Ensure Spotlight GPU resources are released before `Stage` / `RoUninitialize` teardown.
         let quit_clone = this.clone();
-        stage.on_quit(move |cx| {
-            quit_clone.cleanup_with_app(cx);
-        });
-
+        this.app.try_update(|cx| {
+            window.update(cx, |view, _, _| {
+                view.configure(hwnd, initial_scale, demo, open_for_win, vis_cb, action_cb);
+            })?;
+            cx.on_app_quit(move |cx| {
+                quit_clone.cleanup_with_app(cx);
+                async {}
+            })
+            .detach();
+            Ok::<_, anyhow::Error>(())
+        })??;
+        SPOTLIGHT_HWND.store(hwnd.0 as isize, Ordering::Release);
         Ok(this)
     }
 
@@ -320,15 +287,7 @@ impl Spotlight {
 
         unsafe {
             let z = if self.topmost { HWND_TOPMOST } else { HWND_TOP };
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(z),
-                anchor.screen_x,
-                anchor.screen_y,
-                anchor.width.max(16),
-                anchor.height.max(16),
-                SWP_FRAMECHANGED,
-            );
+            let _ = overlay::put(self.hwnd, Some(z), anchor.place(), SWP_FRAMECHANGED);
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.hwnd));
@@ -383,6 +342,13 @@ impl Spotlight {
         Ok(())
     }
 
+    /// Closes it the way it came.
+    pub fn fold(&self) {
+        let _ = self
+            .app
+            .try_update(|app| self.window.update(app, |view, win, cx| view.fold(win, cx)));
+    }
+
     /// Toggle Spotlight open/closed. Returns the new `is_open` state.
     #[allow(dead_code)]
     pub fn toggle(&self, anchor: SpotlightAnchor) -> Result<bool> {
@@ -400,29 +366,23 @@ impl Spotlight {
         if !self.is_open() {
             return Ok(());
         }
-        unsafe {
-            let z = if self.topmost { HWND_TOPMOST } else { HWND_TOP };
-            let flags = if self.topmost {
-                SWP_NOACTIVATE
-            } else {
-                SWP_NOACTIVATE | SWP_NOZORDER
-            };
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(z),
-                anchor.screen_x,
-                anchor.screen_y,
-                anchor.width.max(16),
-                anchor.height.max(16),
-                flags,
-            );
-        }
+        let (level, how) = if self.topmost {
+            (HWND_TOPMOST, SWP_NOACTIVATE)
+        } else {
+            (HWND_TOP, SWP_NOACTIVATE | SWP_NOZORDER)
+        };
+        let _ = overlay::put(self.hwnd, Some(level), anchor.place(), how);
         let _ = self.app.try_update(|app| {
             let _ = self.window.update(app, |view, win, cx| {
                 view.update_anchor(anchor, win, cx);
             });
         });
         Ok(())
+    }
+
+    /// See [`crate::overlay::rest`].
+    pub fn rest(&self) {
+        crate::overlay::rest(self.hwnd);
     }
 
     /// Notify Spotlight that the Windows clipboard changed (`WM_CLIPBOARDUPDATE`).
@@ -477,27 +437,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlay_bounds_centers_and_anchors_pill_near_20_percent() {
-        let a = overlay_bounds(0, 0, 2940, 1912, 2.0);
-        // Full 840pt + 2*64pt = 968pt -> 1936px wide, centered horizontally.
-        assert_eq!(a.width, 1936);
-        assert_eq!(a.screen_x, (2940 - 1936) / 2);
-        // Pill top in screen pt should be ~190 pt (~19.9% of 956 pt).
-        let pill_screen_y_pt = a.screen_y as f32 / 2.0 + a.pill_top;
-        assert!(
-            (pill_screen_y_pt - 190.2).abs() < 2.0,
-            "pill_screen_y_pt={pill_screen_y_pt}"
-        );
+    fn calculator_and_web_action_for_widget_query() {
+        let data = data::SpotlightData::new(true);
+        let results = data.search("18% of 240", data::SearchFilter::All);
+        let answer = results[0].calc.as_ref().unwrap();
+        assert_eq!(answer.primary_value, "43.2");
+        assert!(results.iter().any(|r| r.item_id == "fallback:google"
+            && matches!(r.kind, data::SearchResultKind::FallbackSearch { .. })));
     }
 
     #[test]
-    fn overlay_bounds_clamps_cleanly_in_preview_window() {
-        let a = overlay_bounds(100, 80, 1200, 990, 1.5);
-        assert!(a.screen_x >= 100);
-        assert!(a.screen_y >= 80);
-        assert!(a.screen_x + a.width <= 1300);
-        assert!(a.screen_y + a.height <= 1070);
-        assert!(a.pill_top >= 12.0);
+    fn it_floats_in_the_middle_above_the_center() {
+        for (x, y, w, h, scale) in [
+            (0, 0, 2940, 1912, 2.),
+            (0, 0, 2368, 1332, 1.25),
+            (100, 80, 1200, 990, 1.5),
+        ] {
+            let a = overlay_bounds(x, y, w, h, scale);
+            assert!((a.screen_x + a.width / 2 - (x + w / 2)).abs() <= 1);
+            assert!(a.screen_y + a.height <= y + h);
+            let (field, results) = a.positions(siri::PILL_H);
+            let top = a.screen_y - y + (field as f32 * scale) as i32;
+            assert!(top > h / 10 && top < h / 2, "{top} of {h}");
+            assert_eq!(results, field + siri::PILL_H + siri::PANEL_GAP);
+        }
     }
 
     #[test]

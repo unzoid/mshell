@@ -4,10 +4,14 @@
 //! commands fall back to the installed Segoe Fluent or MDL2 glyphs.
 
 use super::data::{AppIcon, ClipboardItem, ClipboardKind, FileEntry, FileKind};
-use gpui::{BgraImage, ImageFrame, RenderImage};
+use gpui::{App, BgraImage, ImageFrame, RenderImage};
 use std::{
+    borrow::Borrow,
+    cell::RefCell,
     collections::HashMap,
+    hash::Hash,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, OnceLock, mpsc},
     time::Duration,
 };
@@ -509,7 +513,7 @@ fn default_ext_for_kind(kind: FileKind) -> (&'static str, bool) {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum WorkerRequest {
-    AppIcon(String),
+    AppIcon { target: String, px: u32 },
     SystemApp(AppIcon),
     FileThumb(PathBuf),
     FileType { ext: String, is_dir: bool },
@@ -538,9 +542,12 @@ impl ThumbnailWorker {
 
             for req in rx {
                 let image = match &req {
-                    WorkerRequest::AppIcon(target) => extract_app_icon(target),
-                    WorkerRequest::SystemApp(app) => system_app_targets(*app)
-                        .and_then(|targets| targets.iter().find_map(|t| extract_app_icon(t))),
+                    WorkerRequest::AppIcon { target, px } => extract_app_icon(target, *px),
+                    WorkerRequest::SystemApp(app) => system_app_targets(*app).and_then(|targets| {
+                        targets
+                            .iter()
+                            .find_map(|t| extract_app_icon(t, APP_ICON_PX))
+                    }),
                     WorkerRequest::FileThumb(path) => extract_file_thumb(path),
                     WorkerRequest::FileType { ext, is_dir } => extract_file_type_icon(ext, *is_dir),
                 };
@@ -554,75 +561,260 @@ impl ThumbnailWorker {
 }
 
 // ---------------------------------------------------------------------------
-// IconBank — UI-thread cache + async Windows Shell dispatch
+// IconBank — one UI-thread cache + async Windows Shell dispatch
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-pub struct IconBank {
+/// The largest size Spotlight draws an app icon at, with room for a sharp HiDPI scale.
+const APP_ICON_PX: u32 = 80;
+const APPLICATIONS: usize = 64;
+const FILES: usize = 48;
+const FILE_TYPES: usize = 48;
+const CLIPS: usize = 32;
+
+/// A cache that forgets the least recently used entry when it is full.
+pub(crate) struct Lru<K, V> {
+    entries: HashMap<K, (u64, V)>,
+    limit: usize,
+    tick: u64,
+}
+
+impl<K: Eq + Hash + Clone, V> Lru<K, V> {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            limit,
+            tick: 0,
+        }
+    }
+
+    pub(crate) fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Hash + Eq,
+    {
+        self.tick += 1;
+        let (used, value) = self.entries.get_mut(key)?;
+        *used = self.tick;
+        Some(value)
+    }
+
+    /// Inserts `value`, returning the oldest entry when the cache was full.
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
+        let evicted = if !self.entries.contains_key(&key) && self.entries.len() >= self.limit {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(key, _)| key.clone());
+            oldest.and_then(|oldest| {
+                self.entries
+                    .remove_entry(&oldest)
+                    .map(|(key, (_, value))| (key, value))
+            })
+        } else {
+            None
+        };
+        self.tick += 1;
+        self.entries.insert(key, (self.tick, value));
+        evicted
+    }
+
+    fn holds<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Hash + Eq,
+    {
+        self.entries.contains_key(key)
+    }
+
+    /// Fills an entry that is still there; a request that left in the meantime is ignored.
+    fn fill(&mut self, key: &K, value: V) -> bool {
+        match self.entries.get_mut(key) {
+            Some((_, slot)) => {
+                *slot = value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+struct Bank {
     system_glyphs: HashMap<SystemGlyph, Arc<RenderImage>>,
-    clip_gpui: HashMap<u64, Arc<RenderImage>>,
+    clip_gpui: Lru<u64, Arc<RenderImage>>,
     t3: Option<Arc<RenderImage>>,
 
     worker: Option<ThumbnailWorker>,
-    applications: HashMap<String, Option<Arc<RenderImage>>>,
+    applications: Lru<(String, u32), Option<Arc<RenderImage>>>,
     system_apps: HashMap<AppIcon, Option<Arc<RenderImage>>>,
-    files: HashMap<PathBuf, Option<Arc<RenderImage>>>,
-    file_types: HashMap<(String, bool), Option<Arc<RenderImage>>>,
+    files: Lru<PathBuf, Option<Arc<RenderImage>>>,
+    file_types: Lru<(String, bool), Option<Arc<RenderImage>>>,
+    landed: u64,
+    /// Images that left the cache and still have to leave the sprite atlas.
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+impl Default for Bank {
+    fn default() -> Self {
+        Self {
+            system_glyphs: HashMap::new(),
+            clip_gpui: Lru::new(CLIPS),
+            t3: None,
+            worker: None,
+            applications: Lru::new(APPLICATIONS),
+            system_apps: HashMap::new(),
+            files: Lru::new(FILES),
+            file_types: Lru::new(FILE_TYPES),
+            landed: 0,
+            evicted: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static BANK: Rc<RefCell<Bank>> = Rc::new(RefCell::new(Bank::default()));
+}
+
+/// The icon cache of the UI thread. Spotlight, settings and the hub share one.
+#[derive(Clone)]
+pub struct IconBank {
+    bank: Rc<RefCell<Bank>>,
+    /// How many icons had landed when this owner looked last.
+    seen: u64,
+}
+
+impl Default for IconBank {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IconBank {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            bank: BANK.with(Rc::clone),
+            seen: 0,
+        }
     }
 
     /// Drains completed async Windows Shell extractions without blocking the UI thread.
     /// Returns `true` if at least one new icon or thumbnail landed and warrants a repaint.
     pub fn poll(&mut self) -> bool {
+        let mut bank = self.bank.borrow_mut();
+        bank.poll();
+        std::mem::replace(&mut self.seen, bank.landed) != bank.landed
+    }
+
+    /// Removes the images that left the cache from the sprite atlas too.
+    pub fn flush(&mut self, cx: &mut App) {
+        for image in std::mem::take(&mut self.bank.borrow_mut().evicted) {
+            cx.drop_image(image, None);
+        }
+    }
+
+    /// Unified non-blocking icon resolver for any `IconKey`.
+    pub fn resolve_gpui(&mut self, key: &IconKey) -> Arc<RenderImage> {
+        self.bank.borrow_mut().resolve_gpui(key)
+    }
+
+    pub fn system_glyph_gpui(&mut self, glyph: SystemGlyph) -> Arc<RenderImage> {
+        self.bank.borrow_mut().system_glyph_gpui(glyph)
+    }
+
+    /// The icon of an app, once it was read.
+    pub fn extracted_app_gpui(&mut self, path: &Path) -> Option<Arc<RenderImage>> {
+        self.bank.borrow_mut().exe_icon_gpui(path, APP_ICON_PX)
+    }
+
+    /// Genuine T3 AI provider brand badge for the Siri model picker.
+    pub fn t3_badge(&mut self) -> Arc<RenderImage> {
+        self.bank.borrow_mut().t3_badge()
+    }
+
+    /// Resolves an `AppIcon` to its real Windows system app icon (via `shell:AppsFolder`
+    /// or `System32`), or a monochrome symbol for pure commands
+    /// and while async extraction is in flight.
+    pub fn app_gpui(&mut self, icon: AppIcon) -> Arc<RenderImage> {
+        self.bank.borrow_mut().app_gpui(icon)
+    }
+
+    /// Real Windows Shell thumbnail for a file on disk, falling back to the real
+    /// Windows Shell file-type/folder icon, then `Segoe Fluent Icons`.
+    pub fn file_thumb_gpui(&mut self, file: &FileEntry) -> Arc<RenderImage> {
+        self.bank.borrow_mut().file_thumb_gpui(file)
+    }
+
+    /// Real clipboard image thumbnail, real color swatch, or genuine `Segoe Fluent Icons`
+    /// tile for text/URL/image clipboard entries.
+    pub fn clipboard_preview_gpui(&mut self, item: &ClipboardItem) -> Arc<RenderImage> {
+        self.bank.borrow_mut().clipboard_preview_gpui(item)
+    }
+}
+
+impl Bank {
+    fn poll(&mut self) {
         let Some(worker) = &self.worker else {
-            return false;
+            return;
         };
-        let mut updated = false;
         for (req, bitmap) in worker.ready.try_iter().take(8) {
+            let wanted = match &req {
+                WorkerRequest::AppIcon { target, px } => {
+                    self.applications.holds(&(target.clone(), *px))
+                }
+                WorkerRequest::SystemApp(icon) => self.system_apps.contains_key(icon),
+                WorkerRequest::FileThumb(path) => self.files.holds(path),
+                WorkerRequest::FileType { ext, is_dir } => {
+                    self.file_types.holds(&(ext.clone(), *is_dir))
+                }
+            };
+            if !wanted {
+                continue;
+            }
             let img = bitmap.as_ref().map(pixmap_to_gpui);
             if img.is_some() {
-                updated = true;
+                self.landed += 1;
             }
             match req {
-                WorkerRequest::AppIcon(target) => {
-                    self.applications.insert(target, img);
+                WorkerRequest::AppIcon { target, px } => {
+                    self.applications.fill(&(target, px), img);
                 }
                 WorkerRequest::SystemApp(icon) => {
                     self.system_apps.insert(icon, img);
                 }
                 WorkerRequest::FileThumb(path) => {
-                    self.files.insert(path, img);
+                    self.files.fill(&path, img);
                 }
                 WorkerRequest::FileType { ext, is_dir } => {
-                    self.file_types.insert((ext, is_dir), img);
+                    self.file_types.fill(&(ext, is_dir), img);
                 }
             }
         }
-        updated
     }
 
-    fn request_app_icon(&mut self, target: &str) -> Option<Arc<RenderImage>> {
-        if target.is_empty() {
+    fn request_app_icon(&mut self, target: &str, px: u32) -> Option<Arc<RenderImage>> {
+        if target.is_empty() || px == 0 {
             return None;
         }
-        if let Some(cached) = self.applications.get(target) {
+        let key = (target.to_owned(), px);
+        if let Some(cached) = self.applications.get(&key) {
             return cached.clone();
         }
-        if self.applications.len() >= 384 {
-            return None;
-        }
         let worker = self.worker.get_or_insert_with(ThumbnailWorker::new);
-        let key = target.to_owned();
         if worker
             .requests
-            .try_send(WorkerRequest::AppIcon(key.clone()))
+            .try_send(WorkerRequest::AppIcon {
+                target: target.to_owned(),
+                px,
+            })
             .is_ok()
+            && let Some((_, Some(old))) = self.applications.insert(key, None)
         {
-            self.applications.insert(key, None);
+            self.evicted.push(old);
         }
         None
     }
@@ -647,16 +839,14 @@ impl IconBank {
         if let Some(cached) = self.files.get(path) {
             return cached.clone();
         }
-        if self.files.len() >= 160 {
-            return None;
-        }
         let worker = self.worker.get_or_insert_with(ThumbnailWorker::new);
         if worker
             .requests
             .try_send(WorkerRequest::FileThumb(path.to_owned()))
             .is_ok()
+            && let Some((_, Some(old))) = self.files.insert(path.to_owned(), None)
         {
-            self.files.insert(path.to_owned(), None);
+            self.evicted.push(old);
         }
         None
     }
@@ -671,9 +861,6 @@ impl IconBank {
         if let Some(cached) = self.file_types.get(&key) {
             return cached.clone();
         }
-        if self.file_types.len() >= 96 {
-            return None;
-        }
         let worker = self.worker.get_or_insert_with(ThumbnailWorker::new);
         if worker
             .requests
@@ -682,17 +869,18 @@ impl IconBank {
                 is_dir,
             })
             .is_ok()
+            && let Some((_, Some(old))) = self.file_types.insert(key, None)
         {
-            self.file_types.insert(key, None);
+            self.evicted.push(old);
         }
         None
     }
 
     /// Unified non-blocking icon resolver for any `IconKey`.
-    pub fn resolve_gpui(&mut self, key: &IconKey) -> Arc<RenderImage> {
+    fn resolve_gpui(&mut self, key: &IconKey) -> Arc<RenderImage> {
         match key {
             IconKey::AppPath { path, fallback } => self
-                .exe_icon_gpui(path)
+                .exe_icon_gpui(path, APP_ICON_PX)
                 .unwrap_or_else(|| self.system_glyph_gpui(*fallback)),
             IconKey::FileThumb { path, ext, is_dir } => {
                 if let Some(p) = path.as_deref()
@@ -709,7 +897,7 @@ impl IconBank {
         }
     }
 
-    pub fn system_glyph_gpui(&mut self, glyph: SystemGlyph) -> Arc<RenderImage> {
+    fn system_glyph_gpui(&mut self, glyph: SystemGlyph) -> Arc<RenderImage> {
         self.system_glyphs
             .entry(glyph)
             .or_insert_with(|| pixmap_to_gpui(&render_symbol(glyph)))
@@ -718,7 +906,7 @@ impl IconBank {
 
     /// Real Windows Shell file-type or folder icon (async), with `Segoe Fluent Icons`
     /// fallback while extraction is in flight.
-    pub fn file_type_gpui(&mut self, ext: &str, is_dir: bool) -> Arc<RenderImage> {
+    fn file_type_gpui(&mut self, ext: &str, is_dir: bool) -> Arc<RenderImage> {
         if let Some(icon) = self.request_file_type(ext, is_dir) {
             return icon;
         }
@@ -742,17 +930,12 @@ impl IconBank {
     }
 
     /// Extracts a real Windows Shell icon for `.exe`, `.lnk`, or `shell:AppsFolder\<AUMID>`.
-    pub fn exe_icon_gpui(&mut self, path: &Path) -> Option<Arc<RenderImage>> {
-        self.request_app_icon(&path.to_string_lossy())
-    }
-
-    /// Backwards-compatible alias for [`Self::exe_icon_gpui`].
-    pub fn extracted_app_gpui(&mut self, path: &Path) -> Option<Arc<RenderImage>> {
-        self.exe_icon_gpui(path)
+    fn exe_icon_gpui(&mut self, path: &Path, px: u32) -> Option<Arc<RenderImage>> {
+        self.request_app_icon(&path.to_string_lossy(), px)
     }
 
     /// Genuine T3 AI provider brand badge for the Siri model picker.
-    pub fn t3_badge(&mut self) -> Arc<RenderImage> {
+    fn t3_badge(&mut self) -> Arc<RenderImage> {
         self.t3
             .get_or_insert_with(|| {
                 let pm = Pixmap::decode_png(include_bytes!("../../assets/spotlight/t3.png"))
@@ -765,7 +948,7 @@ impl IconBank {
     /// Resolves an `AppIcon` to its real Windows system app icon (via `shell:AppsFolder`
     /// or `System32`), or a monochrome symbol for pure commands
     /// and while async extraction is in flight.
-    pub fn app_gpui(&mut self, icon: AppIcon) -> Arc<RenderImage> {
+    fn app_gpui(&mut self, icon: AppIcon) -> Arc<RenderImage> {
         if let Some(real) = self.request_system_app(icon) {
             return real;
         }
@@ -774,7 +957,7 @@ impl IconBank {
 
     /// Real Windows Shell thumbnail for a file on disk, falling back to the real
     /// Windows Shell file-type/folder icon, then `Segoe Fluent Icons`.
-    pub fn file_thumb_gpui(&mut self, file: &FileEntry) -> Arc<RenderImage> {
+    fn file_thumb_gpui(&mut self, file: &FileEntry) -> Arc<RenderImage> {
         if let Some(path) = file.path.as_deref()
             && let Some(bitmap) = self.request_file_thumb(path)
         {
@@ -793,26 +976,26 @@ impl IconBank {
     }
 
     /// Bitmap thumbnails and glyphs. Color swatches are rendered directly by the view.
-    pub fn clipboard_preview_gpui(&mut self, item: &ClipboardItem) -> Arc<RenderImage> {
+    fn clipboard_preview_gpui(&mut self, item: &ClipboardItem) -> Arc<RenderImage> {
         if let Some(img) = self.clip_gpui.get(&item.id) {
             return img.clone();
         }
-        let img = if let Some((w, h, rgba)) = item.preview_rgba.as_ref()
-            && let Some(pm) = rgba_to_pixmap(*w, *h, rgba)
-        {
-            pixmap_to_gpui(&pm)
-        } else {
-            match item.kind {
+        let Some(pm) = item
+            .preview_rgba
+            .as_ref()
+            .and_then(|(w, h, rgba)| rgba_to_pixmap(*w, *h, rgba))
+        else {
+            return match item.kind {
                 ClipboardKind::Color(_) => self.system_glyph_gpui(SystemGlyph::ColorSwatch),
                 ClipboardKind::Url => self.system_glyph_gpui(SystemGlyph::Link),
                 ClipboardKind::Image { .. } => self.system_glyph_gpui(SystemGlyph::Photos),
                 ClipboardKind::Text => self.system_glyph_gpui(SystemGlyph::Document),
-            }
+            };
         };
-        if self.clip_gpui.len() >= 48 {
-            self.clip_gpui.clear();
+        let img = pixmap_to_gpui(&pm);
+        if let Some((_, old)) = self.clip_gpui.insert(item.id, img.clone()) {
+            self.evicted.push(old);
         }
-        self.clip_gpui.insert(item.id, img.clone());
         img
     }
 }
@@ -1050,14 +1233,10 @@ fn is_shell_uri(target: &str) -> bool {
     bytes.len() >= 6 && bytes[..6].eq_ignore_ascii_case(b"shell:")
 }
 
-/// Extracts a real Windows icon for `.exe`, `.lnk`, or `shell:AppsFolder\<AUMID>`.
-fn extract_app_icon(target: &str) -> Option<Pixmap> {
-    app_icon(target, 80)
-}
-
-/// The same, from a picture that is at least `side` pixels large if there is one.
-pub(crate) fn app_icon(target: &str, side: i32) -> Option<Pixmap> {
-    if let Some(pm) = shell_item_image(target, true, side) {
+/// Extracts a real Windows icon for `.exe`, `.lnk`, or `shell:AppsFolder\<AUMID>`
+/// at `px` pixels square.
+pub(crate) fn extract_app_icon(target: &str, px: u32) -> Option<Pixmap> {
+    if let Some(pm) = shell_item_image(target, px, true) {
         return Some(pm);
     }
     if !is_shell_uri(target) {
@@ -1074,7 +1253,7 @@ pub(crate) fn app_icon(target: &str, side: i32) -> Option<Pixmap> {
 /// Extracts a real aspect-correct Windows Shell thumbnail (or shell icon fallback).
 fn extract_file_thumb(path: &Path) -> Option<Pixmap> {
     let target = path.to_string_lossy();
-    if let Some(pm) = shell_item_image(&target, false, 136) {
+    if let Some(pm) = shell_item_image(&target, 136, false) {
         return Some(pm);
     }
     let is_dir = path.is_dir();
@@ -1101,7 +1280,7 @@ fn extract_file_type_icon(ext: &str, is_dir: bool) -> Option<Pixmap> {
     }
 }
 
-fn shell_item_image(target: &str, icon_only: bool, side: i32) -> Option<Pixmap> {
+fn shell_item_image(target: &str, side: u32, icon_only: bool) -> Option<Pixmap> {
     let parsing_name = if is_shell_uri(target) {
         HSTRING::from(target)
     } else {
@@ -1115,7 +1294,16 @@ fn shell_item_image(target: &str, icon_only: bool, side: i32) -> Option<Pixmap> 
     } else {
         SIIGBF(0)
     };
-    let bitmap = unsafe { item.GetImage(SIZE { cx: side, cy: side }, flags).ok()? };
+    let bitmap = unsafe {
+        item.GetImage(
+            SIZE {
+                cx: side as i32,
+                cy: side as i32,
+            },
+            flags,
+        )
+        .ok()?
+    };
     let _guard = BmpGuard(bitmap);
     hbitmap_to_pixmap(bitmap)
 }
@@ -1256,7 +1444,7 @@ fn hbitmap_to_pixmap(bitmap: HBITMAP) -> Option<Pixmap> {
     Some(pm)
 }
 
-fn hicon_to_pixmap(hicon: HICON) -> Option<Pixmap> {
+pub(crate) fn hicon_to_pixmap(hicon: HICON) -> Option<Pixmap> {
     let mut info = ICONINFO::default();
     unsafe { GetIconInfo(hicon, &mut info).ok()? };
     let _color_guard = BmpGuard(info.hbmColor);
@@ -1407,6 +1595,24 @@ mod tests {
     }
 
     #[test]
+    fn lru_forgets_the_least_recently_used_entry_first() {
+        let mut cache = Lru::new(2);
+        assert!(cache.insert("a", 1).is_none());
+        assert!(cache.insert("b", 2).is_none());
+        assert_eq!(cache.get(&"a"), Some(&1));
+        let evicted = cache.insert("c", 3).expect("full cache evicts");
+        assert_eq!(evicted, ("b", 2));
+        assert_eq!(cache.get(&"b"), None);
+        assert_eq!(cache.get(&"a"), Some(&1));
+        assert_eq!(cache.len(), 2);
+        // Filling a request that left the cache is ignored rather than growing it.
+        assert!(!cache.fill(&"gone", 4));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.insert("c", 5).is_none());
+        assert_eq!(cache.get(&"c"), Some(&5));
+    }
+
+    #[test]
     fn icons_source_uses_zero_macos_png_assets() {
         let src = include_str!("icons.rs");
         for forbidden in [
@@ -1441,14 +1647,19 @@ mod tests {
     fn shell_extracts_real_windows_uwp_exe_and_file_type_icons() {
         let worker = ThumbnailWorker::new();
         let requests = [
-            WorkerRequest::AppIcon(
-                "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
-            ),
-            WorkerRequest::AppIcon(
-                "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+            WorkerRequest::AppIcon {
+                target: "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+                px: 48,
+            },
+            WorkerRequest::AppIcon {
+                target: "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
                     .into(),
-            ),
-            WorkerRequest::AppIcon(r"C:\Windows\explorer.exe".into()),
+                px: 48,
+            },
+            WorkerRequest::AppIcon {
+                target: r"C:\Windows\explorer.exe".into(),
+                px: 48,
+            },
             WorkerRequest::FileType {
                 ext: "pdf".into(),
                 is_dir: false,

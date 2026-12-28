@@ -8,9 +8,11 @@ mod picker;
 mod preview;
 mod surface;
 mod text;
+mod veil;
 use super::cli::Choice;
 use super::siri::{LOOKING_AT, loading_width, send_progress};
 use crate::{
+    overlay::StageBelow,
     spotlight::{
         SpotlightAnchor, SpotlightShellAction,
         data::{
@@ -28,7 +30,6 @@ use crate::{
             working_text_alpha,
         },
     },
-    overlay::StageBelow,
 };
 use action_panel::ActionPanelState;
 use chat::Turn;
@@ -75,7 +76,7 @@ const HISTORY_PEEK: f32 = 44.0;
 const ROW_H: f32 = 58.;
 const APP_ROW_H: f32 = 49.;
 const SUGGESTION_H: f32 = 44.;
-const ANSWER_H: f64 = 178.;
+const ANSWER_H: f64 = 226.;
 const FILTER_H: f32 = 52.;
 
 fn filter_strip<T: Copy + Eq + 'static, const N: usize>(
@@ -448,7 +449,7 @@ impl SpotlightView {
                 && !win.is_window_active()
                 && this.opened_at.elapsed() > Duration::from_millis(220)
             {
-                this.dismiss_from_view(win, cx);
+                this.fold(win, cx);
             }
         });
 
@@ -461,7 +462,9 @@ impl SpotlightView {
                 width: 16,
                 height: 16,
                 scale: scale.max(0.5),
-                pill_top: 64.0,
+                pill_top: super::MARGIN,
+                source_width: PILL_W as f32,
+                source_height: PILL_H as f32,
             },
             below,
             open_flag: Arc::new(AtomicBool::new(false)),
@@ -559,7 +562,16 @@ impl SpotlightView {
         let _ = self.data.poll_background();
 
         let target = self.desired_panel_geometry();
-        self.motion.snap_for_open(target, 38.0);
+        self.motion.snap_for_open(target, 55.0);
+        if !self.motion.reduced {
+            self.motion.primary_w.set(anchor.source_width.into());
+            self.motion.primary_h.set(anchor.source_height.into());
+            self.motion
+                .primary_r
+                .set(f64::from(anchor.source_height) * 0.5);
+            self.motion
+                .set_primary_target(PILL_W, PILL_H, PILL_R, 0.31, 0.94);
+        }
         self.focus.focus(window, cx);
         cx.notify();
         window.refresh();
@@ -594,6 +606,24 @@ impl SpotlightView {
         if self.data.refresh_clipboard() && self.is_open {
             cx.notify();
         }
+    }
+
+    pub(super) fn fold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.motion.reduced || !matches!(self.siri, SiriPhase::Inactive) {
+            self.dismiss_from_view(window, cx);
+            return;
+        }
+        if self.motion.closing_since.is_some() {
+            return;
+        }
+        self.results_due = None;
+        self.motion.opening_since = None;
+        self.motion.closing_since = Some(Instant::now());
+        let h = f64::from(self.anchor.source_height);
+        self.motion
+            .set_primary_target(self.anchor.source_width.into(), h, h * 0.5, 0.175, 1.);
+        self.motion.set_panel_target(None);
+        cx.notify();
     }
 
     fn dismiss_from_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -797,7 +827,8 @@ impl SpotlightView {
                     0.29,
                     0.93,
                 );
-                self.motion.set_panel_target(target);
+                self.motion
+                    .set_panel_target(if answer { None } else { target });
             }
             SiriPhase::Working { started, .. } => {
                 let w = loading_width(started.elapsed().as_secs_f32(), self.motion.reduced);
@@ -839,7 +870,7 @@ impl SpotlightView {
         self.confirm_dialog = None;
         self.editing_quick_key = None;
         self.sync_targets();
-        let caret_base = if mode.has_left_icon() { 74.0 } else { 38.0 };
+        let caret_base = if mode.has_left_icon() { 74.0 } else { 55.0 };
         self.motion.set_caret_target(caret_base, false);
         cx.notify();
         window.refresh();
@@ -890,7 +921,7 @@ impl SpotlightView {
         let caret_base = if self.mode.has_left_icon() {
             74.0
         } else {
-            38.0
+            55.0
         };
         self.motion.set_caret_target(caret_base, false);
         cx.notify();
@@ -1435,6 +1466,10 @@ impl SpotlightView {
         if !self.is_open {
             return;
         }
+        if self.motion.closing_since.take().is_some() {
+            self.motion.open_progress = 1.;
+            self.sync_targets();
+        }
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let ctrl = ks.modifiers.control;
@@ -1893,6 +1928,21 @@ impl SpotlightView {
         if matches!(key, "down" | "up" | "tab") && self.results_due.take().is_some() {
             self.sync_targets();
         }
+        if matches!(key, "up" | "down")
+            && self.motion.primary_h.target == ANSWER_H
+            && self.subview.is_none()
+            && self.mode == SpotlightMode::Default
+            && let Some(idx) = self
+                .data
+                .search(&self.query, self.search_filter)
+                .iter()
+                .position(|r| r.item_id == "fallback:google")
+        {
+            self.selected = if self.selected == 0 { idx } else { 0 };
+            self.keyboard_selection = true;
+            cx.notify();
+            return;
+        }
         let reveal_results = matches!(key, "down" | "up")
             && count > 0
             && self.subview.is_none()
@@ -1956,7 +2006,7 @@ impl SpotlightView {
                     self.set_mode(SpotlightMode::Default, window, cx);
                     return;
                 } else {
-                    self.dismiss_from_view(window, cx);
+                    self.fold(window, cx);
                     return;
                 }
             }
@@ -2317,7 +2367,7 @@ impl SpotlightView {
             .as_ref()
             .map(Picker::text)
             .unwrap_or_else(|| self.query.clone());
-        let left_pad = if has_mode_icon { 34.0 } else { 38.0 };
+        let left_pad = if has_mode_icon { 34.0 } else { 22.0 };
         let show_mic = self.picker.is_none()
             && self.subview.is_none()
             && self.mode == SpotlightMode::Default
@@ -2351,6 +2401,16 @@ impl SpotlightView {
                     cx.notify();
                 }),
             );
+
+        if !has_mode_icon {
+            let lens = self.icons.system_glyph_gpui(SystemGlyph::Search);
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(33.))
+                    .child(img(ImageSource::Render(lens)).size(px(21.)).opacity(0.82)),
+            );
+        }
 
         // Mode or Subview left outline icon
         if has_mode_icon {
@@ -2405,13 +2465,24 @@ impl SpotlightView {
         };
 
         if query.is_empty() {
-            let focus = if self.motion.reduced {
+            // Faint letters blurred while the pill itself fades in turn into coloured
+            // blocks, so the letters come in sharp with it.
+            let focus = if self.motion.reduced || self.motion.open_progress < 0.999 {
                 1.
             } else {
                 (self.motion.caret_last_edit.elapsed().as_secs_f32() / 0.18).min(1.)
             };
             text_group = text_group.child(
-                focus_text(placeholder, query_font(), QUERY_SIZE, 30., 0.52, focus).pl(px(0.5)),
+                focus_text(
+                    "placeholder",
+                    placeholder,
+                    query_font(),
+                    QUERY_SIZE,
+                    30.,
+                    0.52,
+                    focus,
+                )
+                .pl(px(0.5)),
             );
         } else {
             text_group = text_group.child(
@@ -2465,6 +2536,7 @@ impl SpotlightView {
                             }),
                         )
                         .child(focus_text(
+                            "suffix",
                             suffix,
                             query_font(),
                             QUERY_SIZE,
@@ -2542,6 +2614,30 @@ impl SpotlightView {
                             .object_fit(ObjectFit::Contain),
                     ),
             );
+        } else if self.motion.primary_h.target == ANSWER_H {
+            row = row.child(
+                div()
+                    .id("close-answer")
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .text_color(hs_white(0.8))
+                    .bg(hs_white(0.12))
+                    .hover(|s| s.bg(hs_white(0.2)))
+                    .cursor_pointer()
+                    .child("esc")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, win, cx| {
+                            cx.stop_propagation();
+                            this.query.clear();
+                            this.query_edited();
+                            cx.notify();
+                            win.refresh();
+                        }),
+                    ),
+            );
         } else if let Some(ac) = autocomplete {
             let accessory = if let Some(key) = &ac.top_icon_key {
                 Some(result_icon(&mut self.icons, key, 32.))
@@ -2591,10 +2687,18 @@ impl SpotlightView {
                 working_text_alpha(f64::from((age - 0.5).max(0.))) * (focus * 3.8).min(1.)
             };
             line = line.child(
-                focus_text(word, title_font(FontWeight::NORMAL), 19., 26., alpha, focus)
-                    .flex_shrink_0()
-                    .relative()
-                    .left(px(5. * (1. - focus))),
+                focus_text(
+                    word,
+                    word,
+                    title_font(FontWeight::NORMAL),
+                    19.,
+                    26.,
+                    alpha,
+                    focus,
+                )
+                .flex_shrink_0()
+                .relative()
+                .left(px(5. * (1. - focus))),
             );
         }
         line
@@ -2622,10 +2726,18 @@ impl SpotlightView {
             let x = self.motion.caret_x.target as f32 - width
                 + (self.motion.primary_w.value as f32 - PILL_W as f32) * 0.5;
             return base.child(
-                focus_text(text, query_font(), QUERY_SIZE, 30., fade, fade.sqrt())
-                    .flex_shrink_0()
-                    .relative()
-                    .left(px(x)),
+                focus_text(
+                    "leaving",
+                    text,
+                    query_font(),
+                    QUERY_SIZE,
+                    30.,
+                    fade,
+                    fade.sqrt(),
+                )
+                .flex_shrink_0()
+                .relative()
+                .left(px(x)),
             );
         }
         base.pl(px(58.)).child(self.loading_words(age, 0.))
@@ -2786,6 +2898,7 @@ impl SpotlightView {
                         .top(px(43. - 20. * p))
                         .opacity(1. - p)
                         .child(focus_text(
+                            "was",
                             labels[(index - 1) % 3],
                             ui_font(FontWeight::NORMAL),
                             16.,
@@ -2803,6 +2916,7 @@ impl SpotlightView {
                         .top(px(43. + 13. * (1. - p)))
                         .opacity(p)
                         .child(focus_text(
+                            "is",
                             labels[index % 3],
                             ui_font(FontWeight::NORMAL),
                             16.,
@@ -3524,7 +3638,7 @@ impl SpotlightView {
             let badge = item
                 .source_exe
                 .as_deref()
-                .and_then(|p| self.icons.exe_icon_gpui(p))
+                .and_then(|p| self.icons.extracted_app_gpui(p))
                 .or_else(|| (item.source_badge == "T3").then(|| self.icons.t3_badge()));
             let item_id = item.id;
             let is_pinned = item.pinned;
@@ -4488,12 +4602,19 @@ impl Render for SpotlightView {
             return div().size_full().into_any_element();
         }
 
-        let mut needs_next = self.step_frame();
+        let mut needs_next = if self.motion.closing_since.is_some() {
+            if self.motion.advance(&self.siri).1 {
+                self.dismiss_from_view(window, cx);
+                return div().size_full().into_any_element();
+            }
+            true
+        } else {
+            self.step_frame()
+        };
         self.poll_models();
         self.update_send_button(cx);
         let scale = f64::from(self.scale);
         let canvas_w = self.anchor.width as f64 / scale;
-        let pill_top = f64::from(self.anchor.pill_top);
         let cx_pt = canvas_w * 0.5;
 
         // Compute search results + autocomplete once for this frame (fast <0.2ms).
@@ -4508,7 +4629,8 @@ impl Render for SpotlightView {
         } else {
             Vec::new()
         };
-        let autocomplete = if self.picker.is_none()
+        let autocomplete = if self.motion.primary_h.target != ANSWER_H
+            && self.picker.is_none()
             && matches!(self.siri, SiriPhase::Inactive)
             && self.subview.is_none()
             && self.selected == 0
@@ -4528,7 +4650,7 @@ impl Render for SpotlightView {
         let pw = self.motion.primary_w.value.max(40.0);
         let ph = self.motion.primary_h.value.max(32.0);
         let primary_x = cx_pt - pw * 0.5;
-        let primary_y = pill_top;
+        let (primary_y, panel_y) = self.anchor.positions(ph);
 
         let mut query_offset = 0.;
         let (caret_visible, caret_pos) = match &self.siri {
@@ -4543,7 +4665,7 @@ impl Render for SpotlightView {
                 {
                     74.0
                 } else {
-                    38.0
+                    55.0
                 };
                 let shown = self.picker.as_ref().map(Picker::text);
                 let adv = self.measure_text_width(
@@ -4622,11 +4744,12 @@ impl Render for SpotlightView {
         // Synchronize the 480 Hz `uiui_render` GPU glass + Siri layers!
         self.gpu.sync(
             canvas_w,
-            pill_top,
+            primary_y,
+            panel_y,
             scale,
             &self.motion,
             &self.siri,
-            caret_visible,
+            caret_visible && self.motion.closing_since.is_none() && ph >= PILL_H - 4.,
             caret_pos,
             chat_spinner_pos,
         );
@@ -4663,6 +4786,12 @@ impl Render for SpotlightView {
 
         // Build foreground UI over primary container
         let open_op = self.motion.open_progress.clamp(0.0, 1.0) as f32;
+        // Hold text until the lens can contain the final field, avoiding reflow during expansion.
+        let open_op = if self.motion.opening_since.is_some() {
+            open_op * ((pw - 250.) / 240.).clamp(0., 1.) as f32
+        } else {
+            open_op
+        };
         let primary_content: AnyElement = match &self.siri {
             SiriPhase::Inactive => {
                 let mut field = div()
@@ -4678,7 +4807,10 @@ impl Render for SpotlightView {
                 if self.compact_answer(&search_results)
                     && let Some(calc) = &search_results[0].calc
                 {
-                    field = field.child(self.render_answer(calc, cx));
+                    let google = search_results
+                        .iter()
+                        .position(|r| r.item_id == "fallback:google");
+                    field = field.child(self.render_answer(calc, google, cx));
                 }
                 field.into_any_element()
             }
@@ -4700,7 +4832,7 @@ impl Render for SpotlightView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, win, cx| {
-                    this.dismiss_from_view(win, cx);
+                    this.fold(win, cx);
                 }),
             )
             // Layer 0: Native 480 Hz `uiui_render` Liquid Glass + Siri GPU canvas
@@ -4752,7 +4884,7 @@ impl Render for SpotlightView {
             && sph > 18.0
         {
             let spx = cx_pt - spw * 0.5;
-            let spy = primary_y + ph + PANEL_GAP;
+            let spy = panel_y;
 
             // Keep the text and grid at their final width while the glass changes shape.
             let layout_width = self.motion.panel_w.target.max(1.0);
@@ -4844,6 +4976,7 @@ impl Render for SpotlightView {
             }
         }
 
+        self.icons.flush(cx);
         overlay.into_any_element()
     }
 }

@@ -23,17 +23,72 @@ pub struct FallbackSearch {
 
 pub fn builtin_quicklinks() -> Vec<Quicklink> {
     let rows = [
-        ("ql:g", "Google Search", "g", "https://www.google.com/search?q={query}"),
-        ("ql:gh", "GitHub Search", "gh", "https://github.com/search?q={query}"),
-        ("ql:yt", "YouTube Search", "yt", "https://www.youtube.com/results?search_query={query}"),
-        ("ql:w", "Wikipedia", "w", "https://en.wikipedia.org/wiki/Special:Search?search={query}"),
-        ("ql:r", "Reddit Search", "r", "https://www.reddit.com/search/?q={query}"),
-        ("ql:mdn", "MDN Web Docs", "mdn", "https://developer.mozilla.org/en-US/search?q={query}"),
-        ("ql:crates", "crates.io", "crates", "https://crates.io/search?q={query}"),
-        ("ql:npm", "npm Registry", "npm", "https://www.npmjs.com/search?q={query}"),
-        ("ql:maps", "Google Maps", "maps", "https://www.google.com/maps/search/{query}"),
-        ("ql:ddg", "DuckDuckGo", "ddg", "https://duckduckgo.com/?q={query}"),
-        ("ql:so", "Stack Overflow", "so", "https://stackoverflow.com/search?q={query}"),
+        (
+            "ql:g",
+            "Google Search",
+            "g",
+            "https://www.google.com/search?q={query}",
+        ),
+        (
+            "ql:gh",
+            "GitHub Search",
+            "gh",
+            "https://github.com/search?q={query}",
+        ),
+        (
+            "ql:yt",
+            "YouTube Search",
+            "yt",
+            "https://www.youtube.com/results?search_query={query}",
+        ),
+        (
+            "ql:w",
+            "Wikipedia",
+            "w",
+            "https://en.wikipedia.org/wiki/Special:Search?search={query}",
+        ),
+        (
+            "ql:r",
+            "Reddit Search",
+            "r",
+            "https://www.reddit.com/search/?q={query}",
+        ),
+        (
+            "ql:mdn",
+            "MDN Web Docs",
+            "mdn",
+            "https://developer.mozilla.org/en-US/search?q={query}",
+        ),
+        (
+            "ql:crates",
+            "crates.io",
+            "crates",
+            "https://crates.io/search?q={query}",
+        ),
+        (
+            "ql:npm",
+            "npm Registry",
+            "npm",
+            "https://www.npmjs.com/search?q={query}",
+        ),
+        (
+            "ql:maps",
+            "Google Maps",
+            "maps",
+            "https://www.google.com/maps/search/{query}",
+        ),
+        (
+            "ql:ddg",
+            "DuckDuckGo",
+            "ddg",
+            "https://duckduckgo.com/?q={query}",
+        ),
+        (
+            "ql:so",
+            "Stack Overflow",
+            "so",
+            "https://stackoverflow.com/search?q={query}",
+        ),
     ];
     rows.into_iter()
         .map(|(id, name, keyword, url_template)| Quicklink {
@@ -116,8 +171,7 @@ pub fn search_quicklinks<'a>(
         .iter()
         .enumerate()
         .filter_map(|(i, ql)| {
-            let kw = (!ql.keyword.is_empty() && ql.keyword.eq_ignore_ascii_case(q))
-                .then_some(900);
+            let kw = (!ql.keyword.is_empty() && ql.keyword.eq_ignore_ascii_case(q)).then_some(900);
             let score = kw
                 .or_else(|| fuzzy_score(q, &ql.name))
                 .or_else(|| fuzzy_score(q, &ql.keyword).map(|v| v + 40))?;
@@ -235,6 +289,9 @@ mod tests {
         );
         assert_eq!(detect_direct_url("index.ts"), None);
         assert_eq!(detect_direct_url("main.rs"), None);
-        assert_eq!(detect_direct_url("docs.rs/gpui").as_deref(), Some("https://docs.rs/gpui"));
+        assert_eq!(
+            detect_direct_url("docs.rs/gpui").as_deref(),
+            Some("https://docs.rs/gpui")
+        );
     }
 }

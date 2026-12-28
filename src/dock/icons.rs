@@ -1,6 +1,6 @@
 //! Reads the icons of apps and draws them in the look that was chosen, on a thread of its own.
 use super::apps::{App, Launch};
-use crate::spotlight::icons::app_icon;
+use crate::spotlight::icons::extract_app_icon;
 use icon_looks::{Icon, Look};
 use resvg::{tiny_skia::Transform, usvg};
 use std::sync::{
@@ -132,7 +132,7 @@ pub fn draw(subject: &Subject, style: Style) -> (Pixmap, Option<Pixmap>) {
         }
         Subject::Trash { full } => sides(&|side| trash(*full, style.look, side)),
         Subject::App { targets, .. } => {
-            let read = |own: &String| app_icon(own, SOURCE as i32);
+            let read = |own: &String| extract_app_icon(own, SOURCE);
             icon(targets.iter().find_map(read))
         }
     }

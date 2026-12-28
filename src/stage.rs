@@ -9,7 +9,8 @@ use crate::{
     glass, live,
     menu::Menu,
     motion::{self, Curve},
-    overlay::{FrameSource, StageBelow},
+    overlay::{FrameSource, Overlay, StageBelow, overlay},
+    spotlight::ui::SpotlightView,
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
@@ -1369,12 +1370,6 @@ impl Render for GlassView {
 
 type QuitHook = Box<dyn FnOnce(&mut gpui::App)>;
 
-pub(crate) struct ReservedSpotlightWindow {
-    pub(crate) window: WindowHandle<crate::spotlight::ui::SpotlightView>,
-    pub(crate) hwnd: HWND,
-    pub(crate) below: Rc<StageBelow>,
-}
-
 /// Handle to the native 480 Hz GPUI glass stage. All methods are safe to call
 /// synchronously on the UI thread (including from Win32 `WndProc`).
 #[derive(Clone)]
@@ -1385,7 +1380,7 @@ pub struct Stage {
     topmost: bool,
     below: Rc<StageBelow>,
     quit_hooks: Rc<RefCell<Vec<QuitHook>>>,
-    reserved_spotlight: Rc<RefCell<Option<ReservedSpotlightWindow>>>,
+    reserved_spotlight: Rc<RefCell<Option<Overlay<SpotlightView>>>>,
     reserved_dock: Rc<RefCell<Option<crate::dock::Overlays>>>,
 }
 
@@ -1568,53 +1563,17 @@ async fn init_stage(cx: &mut AsyncApp, config: StageConfig) -> Result<Stage> {
         });
     });
 
-    // Pre-open the hidden 16x16 offscreen Spotlight GPUI `WindowKind::PopUp` on the same
-    // shared `ID3D11Device` while inside `async init_stage`, so `Spotlight::open(&stage, ...)`
-    // can configure and return a valid HWND synchronously on the UI thread.
-    let spot_below = Rc::new(StageBelow::new());
-    let spot_title = format!("GlassShell.Spotlight.{}", std::process::id());
-    let spot_options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(-32000.0), px(-32000.0)),
-            size(px(16.0), px(16.0)),
-        ))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(spot_title.clone().into()),
-            appears_transparent: true,
-            traffic_light_position: None,
-        }),
-        focus: false,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        inactive_frame_interval: None,
-        low_power_frame_interval: None,
-        thermal_frame_interval: None,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
-    };
-    let spot_below_for_win = spot_below.clone();
-    let spot_window = cx
-        .open_window(spot_options, move |window, cx| {
-            cx.new(|cx| {
-                crate::spotlight::ui::SpotlightView::new_unconfigured(
-                    config.scale,
-                    spot_below_for_win,
-                    window,
-                    cx,
-                )
-            })
-        })
-        .await
-        .context("failed to open GPUI Spotlight window")?;
-    let spot_hwnd = unsafe { FindWindowW(None, &HSTRING::from(&spot_title)) }
-        .context("failed to locate GPUI Spotlight HWND")?;
-    ensure!(!spot_hwnd.0.is_null(), "GPUI Spotlight HWND is null");
-    unsafe {
-        let _ = ShowWindow(spot_hwnd, SW_HIDE);
-    }
+    // Opened in here, so that `Spotlight::open` finds it without waiting.
+    let spotlight = overlay(
+        cx,
+        config.topmost,
+        "Spotlight",
+        false,
+        move |below, window, cx| {
+            cx.new(|cx| SpotlightView::new_unconfigured(config.scale, below, window, cx))
+        },
+    )
+    .await?;
 
     let dock = if config.dock {
         Some(crate::dock::overlays(cx).await?)
@@ -1629,23 +1588,14 @@ async fn init_stage(cx: &mut AsyncApp, config: StageConfig) -> Result<Stage> {
         topmost: config.topmost,
         below,
         quit_hooks: Rc::new(RefCell::new(Vec::new())),
-        reserved_spotlight: Rc::new(RefCell::new(Some(ReservedSpotlightWindow {
-            window: spot_window,
-            hwnd: spot_hwnd,
-            below: spot_below,
-        }))),
+        reserved_spotlight: Rc::new(RefCell::new(Some(spotlight))),
         reserved_dock: Rc::new(RefCell::new(dock)),
     })
 }
 
 impl Stage {
-    /// GPUI `AsyncApp` handle for opening sibling transparent windows on the same shared `ID3D11Device`.
-    pub(crate) fn app(&self) -> AsyncApp {
-        self.app.clone()
-    }
-
     /// Take the pre-opened hidden Spotlight GPUI window handle + HWND once.
-    pub(crate) fn take_spotlight_window(&self) -> Option<ReservedSpotlightWindow> {
+    pub(crate) fn take_spotlight_window(&self) -> Option<Overlay<SpotlightView>> {
         self.reserved_spotlight.borrow_mut().take()
     }
 

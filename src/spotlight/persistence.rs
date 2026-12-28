@@ -49,7 +49,11 @@ pub struct PersistedState {
 impl PersistedState {
     pub fn default_path() -> Option<PathBuf> {
         let base = std::env::var_os("LOCALAPPDATA")?;
-        Some(PathBuf::from(base).join("glass-shell").join("spotlight_state.json"))
+        Some(
+            PathBuf::from(base)
+                .join("glass-shell")
+                .join("spotlight_state.json"),
+        )
     }
 
     pub fn load_default() -> Self {

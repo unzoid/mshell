@@ -1,16 +1,18 @@
-//! Use the same glyph atlas throughout the focus transition. Only brief,
-//! defocused labels need multiple samples, never the whole window.
+//! Words that come into focus, and the answers of Siri as they are written.
+use super::veil::{through, veil};
 use super::{hs_white, title_font, ui_font};
 use crate::spotlight::siri::{reply_delay, reply_progress};
 use gpui::{
-    Div, Font, FontWeight, ParentElement as _, SharedString, Styled as _, TextAlign, TextRun,
-    Window, canvas, div, point, px,
+    Bounds, Div, Font, FontWeight, ParentElement as _, SharedString, Styled as _, TextAlign,
+    TextRun, Window, canvas, div, point, px,
 };
 use std::{
+    cell::RefCell,
     ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
+use uiui_render::layer::Capture;
 
 fn run(len: usize, font: Font, alpha: f32) -> TextRun {
     TextRun {
@@ -23,7 +25,15 @@ fn run(len: usize, font: Font, alpha: f32) -> TextRun {
     }
 }
 
+/// How far a letter of this size is out of focus, in points.
+fn defocus(focus: f32, size: f32) -> f64 {
+    f64::from((1. - focus.clamp(0., 1.)).powf(1.2) * size * 0.42)
+}
+
+/// Text that comes into focus. It is drawn once and blurred as a picture, so it is as soft as
+/// what is out of focus is, and never a stack of sharp letters.
 pub(super) fn focus_text(
+    id: &'static str,
     label: impl Into<SharedString>,
     font: Font,
     size: f32,
@@ -31,75 +41,17 @@ pub(super) fn focus_text(
     alpha: f32,
     focus: f32,
 ) -> Div {
-    let text = label.into();
-    let base = div()
-        .text_size(px(size))
-        .line_height(px(height))
-        .font(font.clone())
-        .whitespace_nowrap();
-    if focus >= 0.995 || alpha < 0.005 {
-        return base.text_color(hs_white(alpha)).child(text);
-    }
-    // Sample a Gaussian disc over *one* DirectWrite layout. Opposite pairs
-    // keep the centroid stationary as the radius shrinks. No render targets
-    // or per-frame glyph textures, including during repeated searches.
-    base.relative()
-        .text_color(hs_white(0.))
-        .child(text.clone())
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), win, cx| {
-                    let sigma = (1. - focus).powf(1.45) * size * 0.28;
-                    let pairs = if sigma > 1.8 {
-                        22
-                    } else if sigma > 0.65 {
-                        12
-                    } else {
-                        6
-                    };
-                    let opacity = alpha * (0.66 + 0.34 * focus);
-                    let ink = sample_alpha(opacity, pairs);
-                    let line = win.text_system().shape_line(
-                        text.clone(),
-                        px(size),
-                        &[run(text.len(), font.clone(), ink)],
-                        None,
-                    );
-                    let mut draw = |x, y| {
-                        let _ = line.paint(
-                            bounds.origin + point(px(x), px(y)),
-                            px(height),
-                            TextAlign::Left,
-                            None,
-                            win,
-                            cx,
-                        );
-                    };
-                    blur_samples(sigma, pairs, &mut draw);
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
-}
-
-fn sample_alpha(alpha: f32, pairs: usize) -> f32 {
-    if pairs == 0 {
-        return alpha;
-    }
-    1. - (1. - alpha.min(0.99)).powf(1. / (2 * pairs + 1) as f32)
-}
-
-fn blur_samples(sigma: f32, pairs: usize, mut draw: impl FnMut(f32, f32)) {
-    draw(0., 0.);
-    for n in 1..=pairs {
-        let q = n as f32 / (pairs as f32 + 0.5);
-        let r = sigma * (-2. * (1. - q).ln()).sqrt();
-        let (s, c) = (n as f32 * 2.3999631).sin_cos();
-        draw(c * r, s * r);
-        draw(-c * r, -s * r);
-    }
+    div().child(veil(
+        id,
+        defocus(focus, size),
+        div()
+            .text_size(px(size))
+            .line_height(px(height))
+            .font(font)
+            .whitespace_nowrap()
+            .text_color(hs_white(alpha))
+            .child(label.into()),
+    ))
 }
 
 /// A continuous front of ink for both final-only and token-streaming CLIs.
@@ -146,6 +98,8 @@ struct Row {
     ink: Vec<Ink>,
     bold: Vec<Range<usize>>,
     bullet: bool,
+    /// What it is blurred from, for as long as it comes in.
+    picture: RefCell<Option<Rc<Capture>>>,
 }
 
 const BULLET_INDENT: f32 = 22.;
@@ -322,6 +276,7 @@ impl Answer {
                             left: indent,
                             bold: row_bold,
                             bullet: bullet && start == 0,
+                            picture: RefCell::default(),
                         });
                         self.height += height;
                         start = end;
@@ -357,10 +312,9 @@ impl Answer {
                         let edge = (f32::from(origin.y - mask.top()) / 68.).clamp(0., 1.);
                         let edge = edge * edge * (3. - 2. * edge);
                         let alpha = 0.22 + 0.70 * edge;
-                        // Defocus just the leading edge. Once in place, each
-                        // line takes a single paint even while new tokens arrive.
-                        let sigma = (1. - t * 1.65).max(0.) * 1.55;
-                        let pairs = if sigma > 0.25 { 5 } else { 0 };
+                        // Only the leading edge is out of focus. A line in its place is
+                        // plain text again, and its picture is given back.
+                        let blur = defocus((t * 1.4).min(1.), r.size);
                         let mut runs = Vec::new();
                         let push = |runs: &mut Vec<TextRun>, start, end, alpha| {
                             for (len, b) in weights(start, end, &r.bold) {
@@ -371,7 +325,7 @@ impl Answer {
                         if r.ink.last().is_some_and(|s| age < s.at + 0.25) {
                             for segment in &r.ink {
                                 let a = reply_progress(age, segment.at) * alpha;
-                                push(&mut runs, start, segment.end, sample_alpha(a, pairs));
+                                push(&mut runs, start, segment.end, a);
                                 start = segment.end;
                             }
                         } else {
@@ -396,16 +350,18 @@ impl Answer {
                                 cx,
                             );
                         }
-                        blur_samples(sigma, pairs, |x, y| {
-                            let _ = line.paint(
-                                origin + point(px(x), px(y)),
-                                px(r.height),
-                                TextAlign::Left,
-                                None,
-                                win,
-                                cx,
-                            );
-                        });
+                        let place = Bounds::new(origin, gpui::size(line.width, px(r.height)));
+                        let mut write = |win: &mut Window| {
+                            let _ =
+                                line.paint(origin, px(r.height), TextAlign::Left, None, win, cx);
+                        };
+                        let mut picture = r.picture.borrow_mut();
+                        if t >= 0.999 {
+                            *picture = None;
+                            write(win);
+                        } else {
+                            through(picture.get_or_insert_default(), blur, place, win, write);
+                        }
                     }
                 },
             )
@@ -419,17 +375,10 @@ impl Answer {
 mod tests {
     use super::*;
     #[test]
-    fn blur_preserves_position_and_coverage() {
-        let mut center = (0., 0.);
-        let mut a = 0.;
-        let tap = sample_alpha(0.74, 22);
-        blur_samples(4., 22, |x, y| {
-            center.0 += x;
-            center.1 += y;
-            a += (1. - a) * tap;
-        });
-        assert_eq!(center, (0., 0.));
-        assert!((a - 0.74).abs() < 0.0001);
+    fn a_word_comes_into_focus() {
+        let all = [0., 0.25, 0.5, 0.75, 1.].map(|focus| defocus(focus, 20.));
+        assert!(all.windows(2).all(|two| two[0] > two[1]), "{all:?}");
+        assert_eq!(all[4], 0.);
     }
 
     #[test]
@@ -446,6 +395,7 @@ mod tests {
             ink: ink_times(s, None, 0., 0.),
             bold: vec![],
             bullet: false,
+            picture: RefCell::default(),
         };
         let next = ink_times("hello 世界! more", Some(&old), 0., 1.);
         assert_eq!(next[1].at, old.ink[1].at);

@@ -84,6 +84,8 @@ const SCENE: PCWSTR = w!("GlassShell.Scene");
 
 const TICK: usize = 1;
 const CHECK: usize = 2;
+/// Spotlight closed a while ago, and lets go of what it drew with.
+const REST: usize = 3;
 const MOUSE_LEAVE: u32 = 0x02a3;
 
 struct AppRuntime {
@@ -319,6 +321,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             rt.shell.layout_changed(false)?;
                             rt.shell.reposition_spotlight()?;
                         }
+                        WM_TIMER if w.0 == REST => {
+                            let _ = KillTimer(Some(hwnd), REST);
+                            if let Some(spotlight) = &rt.shell.spotlight {
+                                spotlight.rest();
+                            }
+                        }
                         WM_TIMER if w.0 == CHECK => {
                             if let Some((back, _, layer)) = &rt.scene {
                                 let phase = rt.phase;
@@ -472,7 +480,8 @@ impl Shell {
         };
         stage.set_owner(hwnd);
 
-        let spotlight = if !verify {
+        let window = stage.take_spotlight_window().filter(|_| !verify);
+        let spotlight = if let Some(window) = window {
             let hwnd_raw = hwnd.0 as usize;
             let on_visibility: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |open| unsafe {
                 let _ = PostMessageW(
@@ -492,9 +501,8 @@ impl Shell {
                     );
                 });
             match Spotlight::open(
-                &stage,
+                window,
                 SpotlightConfig {
-                    topmost: preview_height.is_none(),
                     demo,
                     scale,
                     owner: hwnd,
@@ -738,7 +746,7 @@ impl Shell {
             return Ok(());
         };
         if spotlight.is_open() {
-            self.dismiss_spotlight();
+            spotlight.fold();
             return Ok(());
         }
         if !from_hotkey
@@ -794,6 +802,9 @@ impl Shell {
     fn on_spotlight_visibility(&mut self, open: bool) -> Result<()> {
         if !open {
             self.spotlight_last_dismiss = Some(Instant::now());
+            unsafe {
+                SetTimer(Some(self.hwnd), REST, 10_000, None);
+            }
             if self.state.open.is_none() {
                 self.set_backdrop_polling(false);
             }

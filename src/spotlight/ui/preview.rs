@@ -24,29 +24,54 @@ fn mono_font() -> Font {
 }
 
 impl SpotlightView {
-    // At 2×, the reference has 36px side insets, a 128px answer and
-    // 48px of space below it. The field and caret never move vertically.
-    pub(super) fn render_answer(&mut self, calc: &CalcResult, cx: &mut Context<Self>) -> Div {
-        let copy = self.icons.system_glyph_gpui(SystemGlyph::Copy);
-        let target = ContextTarget::Calculator(calc.clone());
+    pub(super) fn render_answer(
+        &mut self,
+        calc: &CalcResult,
+        google: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let reveal =
             ((self.motion.primary_h.value - PILL_H) / (ANSWER_H - PILL_H)).clamp(0., 1.) as f32;
         let label = format!("{} =", calc.input_label.trim_end_matches('=').trim());
         let output = calc.primary_value.lines().next().unwrap_or("").to_string();
-        div().w_full().px(px(18.)).opacity(reveal).child(
+        let target = ContextTarget::Calculator(calc.clone());
+        let secondary = hs_white(0.71);
+        let accent = hs_hex(0xffc15c, 1.);
+        let row = |id: &'static str, selected: bool| {
             div()
-                .id("inline-answer")
+                .id(id)
                 .w_full()
                 .h(px(64.))
-                .px(px(16.))
+                .px(px(13.))
                 .flex()
                 .items_center()
-                .surface(
-                    Surface::new(27., hs_white(0.135))
-                        .hover(hs_white(0.18))
-                        .stroke(2., hs_white(0.30)),
-                )
+                .gap(px(13.))
                 .cursor_pointer()
+                .surface(
+                    Surface::new(21., hs_white(if selected { 0.14 } else { 0. }))
+                        .hover(hs_white(0.19)),
+                )
+        };
+        let badge = || {
+            div()
+                .size(px(39.))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .items_center()
+                .rounded(px(12.))
+        };
+        let subtitle = |text: String| {
+            div()
+                .truncate()
+                .font(ui_font(FontWeight::MEDIUM))
+                .text_size(px(12.5))
+                .line_height(px(17.))
+                .text_color(secondary)
+                .child(text)
+        };
+        let mut rows = div().w_full().px(px(12.)).opacity(reveal).child(
+            row("inline-answer", self.selected == 0)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &gpui::MouseDownEvent, win, cx| {
@@ -62,49 +87,67 @@ impl SpotlightView {
                     }),
                 )
                 .child(
+                    badge()
+                        .bg(hs_hex(0xff9f0a, 0.22))
+                        .text_size(px(23.))
+                        .text_color(accent)
+                        .child("="),
+                )
+                .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
                         .child(
                             div()
                                 .truncate()
-                                .font(ui_font(FontWeight::MEDIUM))
-                                .text_size(px(12.5))
-                                .line_height(px(17.))
-                                .text_color(hs_white(0.73))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .font(title_font(FontWeight::MEDIUM))
-                                .text_size(px(18.))
-                                .line_height(px(22.))
-                                .text_color(hs_white(1.))
+                                .font(title_font(FontWeight::SEMIBOLD))
+                                .text_size(px(21.))
+                                .text_color(accent)
+                                .line_height(px(25.))
                                 .child(output),
-                        ),
+                        )
+                        .child(subtitle(label)),
                 )
-                .child(
-                    div()
-                        .ml(px(14.))
-                        .size(px(27.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(hs_white(0.17))
-                        .hover(|s| s.bg(hs_white(0.29)))
-                        .child(
-                            img(ImageSource::Render(copy))
-                                .size(px(16.))
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                ),
-        )
+                .child(subtitle("Copy  ↵".into())),
+        );
+        if let Some(index) = google {
+            let lens = self.icons.system_glyph_gpui(SystemGlyph::WebSearch);
+            rows = rows.child(
+                row("answer-web", self.selected == index)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, win, cx| {
+                            cx.stop_propagation();
+                            this.activate_at(index, false, false, win, cx);
+                        }),
+                    )
+                    .child(
+                        badge()
+                            .bg(hs_white(0.12))
+                            .child(img(ImageSource::Render(lens)).size(px(19.))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font(ui_font(FontWeight::SEMIBOLD))
+                                    .text_size(px(15.))
+                                    .line_height(px(20.))
+                                    .text_color(hs_white(1.))
+                                    .child(format!("Search the web for “{}”", self.query)),
+                            )
+                            .child(subtitle("Google".into())),
+                    ),
+            );
+        }
+        rows
     }
 }
 
