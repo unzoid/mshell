@@ -16,6 +16,7 @@ use std::{
     io,
     rc::Rc,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use uiui::{MenuItem, Symbol};
 use windows::Win32::{
@@ -283,9 +284,9 @@ pub struct Clicks {
     own: Rc<RefCell<Option<Overlay<Sheet>>>>,
     token: Cell<Option<u64>>,
     place: Cell<CaptureRect>,
-    /// The right button counts as down since the click that asked for the menu.
-    held: Cell<bool>,
-    _listener: Listener,
+    /// A picture from before the menu, of which place and when.
+    early: Cell<Option<(CaptureRect, Instant, u64)>>,
+    _listener: Option<Listener>,
 }
 
 impl Clicks {
@@ -295,10 +296,18 @@ impl Clicks {
         let post = move |w: usize| unsafe {
             let _ = PostMessageW(Some(HWND(target as _)), note, WPARAM(w), LPARAM(0));
         };
-        let listener = Listener::start(move |event| {
+        let hear = move |event| {
             into.lock().unwrap().push_back(event);
             post(0);
-        })?;
+        };
+        #[cfg(not(test))]
+        let listener = Some(Listener::start(hear)?);
+        #[cfg(test)]
+        let listener = Listener::start(hear).ok();
+        #[cfg(test)]
+        {
+            *super::live::EVENTS.lock().unwrap() = Some(events.clone());
+        }
         let own = Rc::<RefCell<Option<Overlay<Sheet>>>>::default();
         let slot = Rc::downgrade(&own);
         app.spawn(async move |cx| {
@@ -331,7 +340,7 @@ impl Clicks {
             own,
             token: Cell::default(),
             place: Cell::default(),
-            held: Cell::default(),
+            early: Cell::default(),
             _listener: listener,
         })
     }
@@ -349,6 +358,7 @@ impl Clicks {
                 return;
             };
             match event {
+                Event::Soon { x, y } => self.prepare(POINT { x, y }, engine),
                 Event::Show {
                     session,
                     x,
@@ -373,6 +383,28 @@ impl Clicks {
         }
     }
 
+    /// The picture of what is behind takes longer than the menu, so it is made while the button is
+    /// still down.
+    fn prepare(&self, at: POINT, engine: Option<&BackdropEngine>) {
+        if self.token.get().is_some() {
+            // Another menu takes its place at once.
+            self.with(Sheet::dismiss);
+            self.hide();
+        }
+        let own = self.own.borrow().clone();
+        if let (Some(own), Some((screen, scale, true)), Some(engine)) = (own, screen(at), engine) {
+            let place = room(at, screen, scale);
+            let picture = self.look(engine, own.hwnd, place);
+            self.early
+                .set(picture.map(|own| (place, Instant::now(), own)));
+        }
+    }
+
+    fn look(&self, engine: &BackdropEngine, hwnd: HWND, place: CaptureRect) -> Option<u64> {
+        engine.hide_also(&[hwnd]);
+        engine.capture_now(Reader::Menu, place, false).ok()
+    }
+
     fn show(
         &self,
         session: Session,
@@ -392,10 +424,14 @@ impl Clicks {
         if !session.claims() {
             return;
         }
-        let glass = engine.filter(|_| main).filter(|engine| {
-            engine.hide_also(&[own.hwnd]);
-            engine.capture_now(Reader::Menu, place, false).is_ok()
+        let early = self.early.take().is_some_and(|(of, at, picture)| {
+            of == place
+                && at.elapsed() < Duration::from_secs(1)
+                && engine.is_some_and(|own| own.feed().latest_gen() == picture)
         });
+        let glass = engine
+            .filter(|_| main)
+            .filter(|engine| early || self.look(engine, own.hwnd, place).is_some());
         own.below
             .set_source(glass.map(|engine| engine.feed() as Arc<dyn FrameSource>));
         own.below.set_place(place);
@@ -405,9 +441,6 @@ impl Clicks {
                 GetAsyncKeyState(i32::from(key.0));
             }
             let_through(own.hwnd, false);
-            // Windows never heard that the button of this click went up.
-            let right = GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0;
-            self.held.set(right);
             if overlay::put(own.hwnd, Some(HWND_TOPMOST), place, SWP_NOACTIVATE).is_err() {
                 return session.native();
             }
@@ -446,15 +479,7 @@ impl Clicks {
             let _ = GetCursorPos(&mut at);
             // Down now, or for a moment since the last time.
             let down = |key: VIRTUAL_KEY| GetAsyncKeyState(i32::from(key.0)) != 0;
-            let pressed = KEYS.map(|key| {
-                if key != VK_RBUTTON || !self.held.get() {
-                    return down(key);
-                }
-                let own = GetAsyncKeyState(i32::from(key.0));
-                self.held.set(own < 0);
-                // It only goes up with another click, which Explorer got.
-                own >= 0 || own & 1 != 0
-            });
+            let pressed = KEYS.map(down);
             let own = self.place.get();
             let inside = (own.x..own.x + own.w as i32).contains(&at.x)
                 && (own.y..own.y + own.h as i32).contains(&at.y);

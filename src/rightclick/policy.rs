@@ -1,10 +1,6 @@
 //! Only a complete, ordinary mouse click in the same file list can be ours.
 use super::Click;
 
-pub(super) fn listen(shell: bool, equal: bool, covered: bool) -> bool {
-    shell && equal && !covered
-}
-
 pub(super) struct Hit<'a> {
     pub class: &'a str,
     pub inside_view: bool,
@@ -38,41 +34,83 @@ pub(super) fn physical(flags: u32, extra: usize) -> bool {
     flags == 0 && extra & 0xffff_ff00 != 0xff51_5700
 }
 
-#[derive(Default)]
-pub(super) struct Gesture(Option<Click>);
+/// What Windows still has to hear of a click that was held back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Owed {
+    Down,
+    Click,
+}
+
+/// Windows hears of the whole right click or of nothing. With only half of it, it takes the button
+/// for held, and the mouse stays with the window below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Gesture {
+    #[default]
+    None,
+    Held {
+        click: Click,
+        threshold: (u32, u32),
+    },
+    /// It wasn't for a menu, and Windows gets it in a moment.
+    Owed(Owed),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Up {
+    Pass,
+    Ours(Click),
+    /// Held back too, as it would come before the rest.
+    Late,
+}
 
 impl Gesture {
-    pub fn down(&mut self, target: Option<Click>, modified: bool) {
-        self.0 = target.filter(|_| !modified);
+    /// Whether to hold it back.
+    pub fn down(&mut self, target: Option<(Click, (u32, u32))>) -> bool {
+        if let Self::Owed(own) = self {
+            // Two buttons down in a row, so the first one went up unseen.
+            *own = Owed::Click;
+            return false;
+        }
+        *self = target.map_or(Self::None, |(click, threshold)| Self::Held {
+            click,
+            threshold,
+        });
+        target.is_some()
     }
 
-    pub fn moved(&mut self, x: i32, y: i32, threshold: (u32, u32)) {
-        if self
-            .0
-            .is_some_and(|p| p.x.abs_diff(x) >= threshold.0 || p.y.abs_diff(y) >= threshold.1)
-        {
-            self.0 = None;
+    /// Whether this ended it: it is a drag now, which Explorer does.
+    pub fn moved(&mut self, x: i32, y: i32) -> bool {
+        let far = matches!(self, Self::Held { click, threshold }
+            if click.x.abs_diff(x) >= threshold.0 || click.y.abs_diff(y) >= threshold.1);
+        far && self.give_back()
+    }
+
+    /// Another button, or the end. Whether there was something to give back.
+    pub fn give_back(&mut self) -> bool {
+        let held = matches!(self, Self::Held { .. });
+        if held {
+            *self = Self::Owed(Owed::Down);
+        }
+        held
+    }
+
+    pub fn up(&mut self) -> Up {
+        match std::mem::take(self) {
+            Self::None => Up::Pass,
+            Self::Held { click, .. } => Up::Ours(click),
+            Self::Owed(_) => {
+                *self = Self::Owed(Owed::Click);
+                Up::Late
+            }
         }
     }
 
-    pub fn up(
-        &mut self,
-        target: Option<Click>,
-        modified: bool,
-        threshold: (u32, u32),
-    ) -> Option<Click> {
-        let Some(end) = target else {
-            self.0 = None;
+    pub fn owed(&mut self) -> Option<Owed> {
+        let Self::Owed(own) = *self else {
             return None;
         };
-        self.moved(end.x, end.y, threshold);
-        let start = self.0.take()?;
-        (!modified
-            && start.root == end.root
-            && start.view == end.view
-            && start.pid == end.pid
-            && start.target == end.target)
-            .then_some(end)
+        *self = Self::None;
+        Some(own)
     }
 }
 
@@ -80,6 +118,7 @@ impl Gesture {
 mod tests {
     use super::*;
     const TARGET: Click = Click {
+        front: 1,
         root: 1,
         view: 2,
         target: 3,
@@ -90,13 +129,37 @@ mod tests {
     };
     const LIMIT: (u32, u32) = (4, 4);
 
+    fn held() -> Gesture {
+        let mut own = Gesture::default();
+        assert!(own.down(Some((TARGET, LIMIT))));
+        own
+    }
+
     #[test]
-    fn only_a_foreground_shell_with_the_same_rights() {
-        assert!(listen(true, true, false));
-        assert!(!listen(true, false, false), "other rights");
-        assert!(!listen(true, true, true), "fullscreen Explorer");
-        assert!(!listen(false, true, true), "game");
-        assert!(!listen(false, true, false), "unfocused Explorer");
+    fn windows_hears_all_of_a_click_or_nothing() {
+        let mut own = held();
+        assert!(!own.moved(-297, 153));
+        assert_eq!(own.up(), Up::Ours(TARGET));
+        assert_eq!((own.owed(), own.up()), (None, Up::Pass));
+
+        // A drag: it gets the button, and hears itself that it goes up.
+        let mut own = held();
+        assert!(own.moved(-296, 150));
+        assert!(!own.moved(-200, 150), "only once");
+        assert_eq!(own.owed(), Some(Owed::Down));
+        assert_eq!(own.up(), Up::Pass);
+
+        // The button went up before Windows got it.
+        let mut own = held();
+        assert!(own.give_back());
+        assert_eq!(own.up(), Up::Late);
+        assert_eq!((own.owed(), own), (Some(Owed::Click), Gesture::None));
+
+        // Somewhere else.
+        let mut own = Gesture::default();
+        assert!(!own.down(None));
+        assert!(!own.moved(0, 0));
+        assert_eq!((own.up(), own.owed()), (Up::Pass, None));
     }
     #[test]
     fn edits_navigation_headers_and_address_bar_are_native() {
@@ -170,52 +233,5 @@ mod tests {
         assert!(!physical(0, 0xff51_5701), "pen");
         assert!(!physical(0, 0xff51_5780), "touch");
         assert!(!physical(1, 0), "injected");
-        let mut g = Gesture::default();
-        assert!(
-            g.up(Some(TARGET), false, LIMIT).is_none(),
-            "no down on focus change"
-        );
-        assert!(
-            g.up(None, false, LIMIT).is_none(),
-            "menu key and Shift+F10 have no mouse pair"
-        );
-    }
-    #[test]
-    fn drags_stay_native_even_if_the_pointer_returns() {
-        let mut g = Gesture::default();
-        g.down(Some(TARGET), false);
-        g.moved(-304, 150, LIMIT);
-        assert!(g.up(Some(TARGET), false, LIMIT).is_none());
-        g.down(Some(TARGET), false);
-        assert!(
-            g.up(Some(Click { y: 160, ..TARGET }), false, LIMIT)
-                .is_none()
-        );
-    }
-    #[test]
-    fn shift_on_either_edge_or_a_different_target_passes() {
-        let mut g = Gesture::default();
-        for (down, up) in [(true, false), (false, true), (true, true)] {
-            g.down(Some(TARGET), down);
-            assert!(g.up(Some(TARGET), up, LIMIT).is_none());
-        }
-        for other in [
-            None,
-            Some(Click { root: 5, ..TARGET }),
-            Some(Click { view: 5, ..TARGET }),
-            Some(Click {
-                target: 5,
-                ..TARGET
-            }),
-        ] {
-            g.down(Some(TARGET), false);
-            assert!(g.up(other, false, LIMIT).is_none());
-        }
-        for desktop in [false, true] {
-            let target = Some(Click { desktop, ..TARGET });
-            g.down(target, false);
-            assert!(g.up(target, false, LIMIT).is_some());
-            assert!(g.up(target, false, LIMIT).is_none());
-        }
     }
 }

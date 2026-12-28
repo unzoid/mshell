@@ -149,7 +149,7 @@ fn flags(desktop: bool, hit: bool) -> u32 {
 }
 
 fn selected(hit: bool, mut state: impl FnMut() -> Result<(bool, i32)>) -> Result<i32> {
-    let until = Instant::now() + Duration::from_millis(80);
+    let until = Instant::now() + Duration::from_millis(150);
     loop {
         let (selected, count) = state()?;
         if policy::consistent(hit, selected, count) {
@@ -180,6 +180,14 @@ pub(super) fn live(click: Click) -> Result<Source> {
     ensure!(!owner.is_invalid());
     unsafe {
         let view: IFolderView2 = shell.cast()?;
+        // Explorer doesn't know of the click, so this selects what it would have.
+        match &item {
+            Some(item) if !item.CurrentIsSelected()?.as_bool() => item.Select()?,
+            None if !bare && view.ItemCount(SVGIO_SELECTION)? > 0 => {
+                view.SelectItem(-1, SVSI_DESELECTOTHERS.0 as u32)?;
+            }
+            _ => {}
+        }
         let count = selected(hit, || {
             let yes = match &item {
                 Some(item) => item.CurrentIsSelected()?.as_bool(),
@@ -282,6 +290,28 @@ pub(super) fn sample(dir: &std::path::Path, kind: &str) -> Result<Source> {
     })
 }
 
+/// A point where the desktop itself is seen.
+#[cfg(test)]
+pub(super) fn in_sight() -> Option<windows::Win32::Foundation::POINT> {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
+    unsafe {
+        let class = windows::core::w!("SHELLDLL_DefView");
+        let view = FindWindowExW(Some(GetShellWindow()), None, class, None).ok()?;
+        let (w, h) = (
+            GetSystemMetrics(SM_CXSCREEN) / 16,
+            GetSystemMetrics(SM_CYSCREEN) / 16,
+        );
+        // From below, as most windows are at the top.
+        (0..w * h)
+            .rev()
+            .map(|i| POINT {
+                x: i % w * 16,
+                y: i / w * 16,
+            })
+            .find(|at| WindowFromPoint(*at) == view)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +346,7 @@ mod tests {
             let top = FindWindowW(w!("Progman"), None)?;
             let view = FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None)?;
             let click = Click {
+                front: 0,
                 root: top.0 as isize,
                 view: view.0 as isize,
                 target: view.0 as isize,
@@ -346,32 +377,20 @@ mod tests {
     #[test]
     #[ignore = "requires a piece of the desktop in sight"]
     fn a_click_on_the_desktop_in_sight_gets_its_menu() -> Result<()> {
-        use windows::Win32::{
-            Foundation::POINT,
-            UI::{
-                HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
-                WindowsAndMessaging::{
-                    FindWindowExW, GetShellWindow, GetSystemMetrics, GetWindowThreadProcessId,
-                    SM_CXSCREEN, SM_CYSCREEN,
-                },
-            },
+        use windows::Win32::UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            WindowsAndMessaging::{FindWindowExW, GetShellWindow, GetWindowThreadProcessId},
         };
         unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             windows::Win32::System::Ole::OleInitialize(None)?;
             let top = GetShellWindow();
             let view = FindWindowExW(Some(top), None, windows::core::w!("SHELLDLL_DefView"), None)?;
-            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            let at = (0..w * h / 256)
-                .map(|i| POINT {
-                    x: i % (w / 16) * 16,
-                    y: i / (w / 16) * 16,
-                })
-                .find(|at| WindowFromPoint(*at) == view);
-            let at = at.ok_or_else(|| anyhow::anyhow!("the desktop is covered"))?;
+            let at = in_sight().ok_or_else(|| anyhow::anyhow!("the desktop is covered"))?;
             let mut pid = 0;
             GetWindowThreadProcessId(view, Some(&mut pid));
             let click = Click {
+                front: 0,
                 root: top.0 as isize,
                 view: view.0 as isize,
                 target: view.0 as isize,
@@ -402,6 +421,43 @@ mod tests {
                     println!("  {label} enabled {enabled} checked {checked}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// What the first menu of a process costs, and those after it.
+    #[test]
+    #[ignore = "loads the extensions of this PC"]
+    fn how_long_menus_take() -> Result<()> {
+        use windows::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
+        let memory = || unsafe {
+            let mut own = PROCESS_MEMORY_COUNTERS_EX::default();
+            let size = size_of_val(&own) as u32;
+            GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut own).cast(), size).unwrap();
+            own.PrivateUsage as f64 / 1048576.
+        };
+        unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
+        println!("{:.1} MB", memory());
+        for kind in [
+            "desktop",
+            "desktop",
+            "background",
+            "file",
+            "folder",
+            "file",
+            "desktop",
+        ] {
+            let folder = tempfile::tempdir()?;
+            let start = Instant::now();
+            let source = sample(folder.path(), kind)?;
+            let made = start.elapsed();
+            let own = super::super::shell::Native::query(source)?;
+            let asked = start.elapsed();
+            drop(own);
+            println!("{kind}: made {made:?}, asked {asked:?}, {:.1} MB", memory());
         }
         Ok(())
     }

@@ -1,4 +1,9 @@
-use super::{Click, Item, Menu, hook, shell::Native, view};
+use super::{
+    Click, Item, Menu,
+    hook::{self, Inbox, Press},
+    shell::Native,
+    view,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -7,22 +12,24 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HWND, SetHandleInformation},
+    Foundation::{
+        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HWND, LPARAM, SetHandleInformation, WPARAM,
+    },
     System::{
         Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         JobObjects::*,
         Ole::{OleInitialize, OleUninitialize},
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
-        Threading::CREATE_NO_WINDOW,
+        Threading::{CREATE_NO_WINDOW, GetCurrentThreadId},
     },
     UI::{
         HiDpi::*,
@@ -33,7 +40,8 @@ use windows::Win32::{
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Start(Click),
+    /// The number is that of the click, and comes back with all that belongs to it.
+    Start(u64, Click),
     Sample(String),
     Open(u32),
     Choose(u32),
@@ -43,6 +51,7 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    /// Ready for the next click.
     Idle,
     Menu(Menu),
     Unavailable,
@@ -81,10 +90,10 @@ pub(crate) fn helper() -> Result<()> {
             }
         }
     }
-    let held = Held::new();
+    let held = hold();
     let result = serve();
-    if let (Ok(true), Ok(held)) = (&result, held) {
-        held.wait();
+    if let (Ok(Some(before)), Ok(())) = (&result, held) {
+        wait(*before);
     }
     unsafe {
         OleUninitialize();
@@ -95,42 +104,37 @@ pub(crate) fn helper() -> Result<()> {
 /// Properties and copying go on in threads of the Shell after the command returned. Some hold on to
 /// this for as long as they need the process, but Properties doesn't, and its window only comes
 /// later. So the process also stays while it has a window, and some time after that.
-struct Held {
-    /// How many hold on when nobody else does.
-    ours: i32,
-}
+///
 /// The Shell counts here until the process ends, so it never goes away.
 static HOLDS: AtomicI32 = AtomicI32::new(0);
-impl Held {
-    /// Once in a process.
-    fn new() -> Result<Self> {
-        let mut own = None;
-        unsafe {
-            SHCreateThreadRef(HOLDS.as_ptr(), &mut own)?;
-            let own = own.context("no reference")?;
-            SHSetInstanceExplorer(&own);
-            SHSetThreadRef(&own)?;
-            // A thread of the Shell can still ask for it after the command, so it stays set.
-            std::mem::forget(own);
-        }
-        Ok(Self {
-            ours: HOLDS.load(Ordering::Acquire),
-        })
-    }
 
-    fn wait(self) {
-        let mut last = Instant::now();
-        loop {
-            if HOLDS.load(Ordering::Acquire) > self.ours || window().is_some() {
-                last = Instant::now();
-            } else if last.elapsed() >= REST {
-                return;
-            }
-            unsafe {
-                MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            }
-            pump();
+/// Once in a process.
+fn hold() -> Result<()> {
+    let mut own = None;
+    unsafe {
+        SHCreateThreadRef(HOLDS.as_ptr(), &mut own)?;
+        let own = own.context("no reference")?;
+        SHSetInstanceExplorer(&own);
+        SHSetThreadRef(&own)?;
+        // A thread of the Shell can still ask for it after the command, so it stays set.
+        std::mem::forget(own);
+    }
+    Ok(())
+}
+
+/// Until as many hold on as before the command.
+fn wait(before: i32) {
+    let mut last = Instant::now();
+    loop {
+        if HOLDS.load(Ordering::Acquire) > before || window().is_some() {
+            last = Instant::now();
+        } else if last.elapsed() >= REST {
+            return;
         }
+        unsafe {
+            MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+        pump();
     }
 }
 
@@ -168,51 +172,114 @@ fn pump() {
     }
 }
 
-/// Whether a command was carried out.
-fn serve() -> Result<bool> {
-    write(std::io::stdout().lock(), &Reply::Idle)?;
-    let first = read::<Request>(std::io::stdin().lock())?;
+/// The next one, or nothing when the shell is gone. The extensions get their messages meanwhile.
+fn next(recv: &mpsc::Receiver<Request>) -> Option<Request> {
+    loop {
+        pump();
+        match recv.try_recv() {
+            Ok(own) => return Some(own),
+            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Err(mpsc::TryRecvError::Empty) => unsafe {
+                MsgWaitForMultipleObjectsEx(None, 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            },
+        }
+    }
+}
+
+/// Answers one click after the other, until a command is carried out. Then this is how many held
+/// on before it.
+fn serve() -> Result<Option<i32>> {
     let (send, recv) = mpsc::sync_channel(2);
+    let main = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
         while let Ok(request) = read::<Request>(&mut input) {
             if send.send(request).is_err() {
                 break;
             }
+            let _ = unsafe { PostThreadMessageW(main, WM_NULL, WPARAM(0), LPARAM(0)) };
         }
+        drop(send);
+        let _ = unsafe { PostThreadMessageW(main, WM_NULL, WPARAM(0), LPARAM(0)) };
     });
-    let temp;
-    let source = match first {
-        Request::Start(click) if !super::testing() => view::live(click)?,
-        Request::Sample(kind) if super::testing() => {
-            temp = tempfile::tempdir()?;
-            view::sample(temp.path(), &kind)?
-        }
-        _ => anyhow::bail!("missing target"),
-    };
-    let (mut native, root) = Native::query(source)?;
     let mut output = std::io::stdout().lock();
-    write(&mut output, &Reply::Menu(root))?;
-    loop {
-        // Keep the extension's STA responsive while the user reads the menu.
-        pump();
-        match recv.recv_timeout(Duration::from_millis(12)) {
-            Ok(Request::Open(id)) => write(
-                &mut output,
-                &native.open(id).map_or(Reply::Unavailable, Reply::Menu),
-            )?,
-            Ok(Request::Choose(id)) => {
-                native.choose(id, || {
-                    write(&mut output, &Reply::Confirm)?;
-                    ensure!(matches!(recv.recv_timeout(BRANCH)?, Request::Invoke));
-                    Ok(())
-                })?;
-                // The shell may have stopped listening by now.
-                let _ = write(&mut output, &Reply::Done);
-                return Ok(true);
+    let mut early = None;
+    if !super::testing() {
+        // The first menu loads all extensions, which takes ten times as long as the next one.
+        for kind in ["desktop", "file", "folder"] {
+            early = recv.try_recv().ok();
+            if early.is_some() {
+                break;
             }
-            Err(RecvTimeoutError::Timeout) => continue,
-            _ => return Ok(false),
+            if let Ok(folder) = tempfile::tempdir()
+                && let Err(err) = view::sample(folder.path(), kind).and_then(Native::query)
+            {
+                eprintln!("{kind}: {err}");
+            }
+        }
+    }
+    let mut click = 0;
+    write(&mut output, &(click, Reply::Idle))?;
+    loop {
+        let Some(request) = early.take().or_else(|| next(&recv)) else {
+            return Ok(None);
+        };
+        let temp;
+        let source = match request {
+            Request::Start(own, at) if !super::testing() => {
+                click = own;
+                view::live(at)
+            }
+            Request::Sample(kind) if super::testing() => {
+                temp = tempfile::tempdir()?;
+                view::sample(temp.path(), &kind)
+            }
+            Request::Dismiss => {
+                write(&mut output, &(click, Reply::Idle))?;
+                continue;
+            }
+            // What came too late for a menu that is gone.
+            _ => continue,
+        };
+        let (mut native, root) = match source.and_then(Native::query) {
+            Ok(own) => own,
+            Err(err) => {
+                eprintln!("No menu: {err}");
+                write(&mut output, &(click, Reply::Unavailable))?;
+                continue;
+            }
+        };
+        write(&mut output, &(click, Reply::Menu(root)))?;
+        loop {
+            match next(&recv) {
+                Some(Request::Open(id)) => {
+                    let own = native.open(id).map_or(Reply::Unavailable, Reply::Menu);
+                    write(&mut output, &(click, own))?;
+                }
+                Some(Request::Choose(id)) => {
+                    let mut before = None;
+                    let done = native.choose(id, || {
+                        write(&mut output, &(click, Reply::Confirm))?;
+                        ensure!(matches!(recv.recv_timeout(BRANCH)?, Request::Invoke));
+                        before = Some(HOLDS.load(Ordering::Acquire));
+                        Ok(())
+                    });
+                    if before.is_some() {
+                        // The shell may have stopped listening by now.
+                        let own = done.map_or(Reply::Unavailable, |()| Reply::Done);
+                        let _ = write(&mut output, &(click, own));
+                        return Ok(before);
+                    }
+                    write(&mut output, &(click, Reply::Unavailable))?;
+                }
+                Some(Request::Dismiss) => {
+                    drop(native);
+                    write(&mut output, &(click, Reply::Idle))?;
+                    break;
+                }
+                Some(_) => {}
+                None => return Ok(None),
+            }
         }
     }
 }
@@ -250,14 +317,14 @@ pub(crate) fn probe(kind: String) -> Result<()> {
     ensure!(super::testing());
     let start = Instant::now();
     let mut helper = Helper::spawn()?;
-    let child = helper.child.as_mut().unwrap();
-    let mut input = child.stdin.take().context("stdin")?;
-    let mut output = BufReader::new(child.stdout.take().context("stdout")?);
-    ensure!(matches!(read::<Reply>(&mut output)?, Reply::Idle));
+    let next = |helper: &Helper| -> Result<Signal> {
+        Ok(helper.recv.recv_timeout(Duration::from_secs(10))?.1)
+    };
+    ensure!(matches!(next(&helper)?, Signal::Idle));
     let mut mem = PROCESS_MEMORY_COUNTERS_EX::default();
     unsafe {
         GetProcessMemoryInfo(
-            HANDLE(child.as_raw_handle()),
+            HANDLE(helper.child.as_ref().unwrap().as_raw_handle()),
             (&raw mut mem).cast(),
             size_of_val(&mem) as u32,
         )?;
@@ -271,41 +338,46 @@ pub(crate) fn probe(kind: String) -> Result<()> {
     if kind == "idle" {
         helper.job.take();
         let until = Instant::now() + Duration::from_secs(2);
-        while child.try_wait()?.is_none() {
+        while helper.alive() {
             ensure!(Instant::now() < until, "helper survived its job");
             std::thread::sleep(Duration::from_millis(10));
         }
         println!("idle helper exited on job close");
         return Ok(());
     }
-    let start = Instant::now();
-    write(&mut input, &Request::Sample(kind.clone()))?;
-    let Reply::Menu(root) = read(&mut output)? else {
-        anyhow::bail!("missing root")
-    };
-    println!(
-        "{kind} root {:?} (Windows labels in order) {}",
-        start.elapsed(),
-        summary(&root)
-    );
-    for item in &root.items {
-        if let Item::Row {
-            id,
-            label,
-            verb,
-            submenu: Some(_),
-            ..
-        } = item
-            && matches!(verb.as_str(), "arrange" | "view" | "groupby" | "New")
-        {
-            write(&mut input, &Request::Open(*id))?;
-            if let Reply::Menu(sub) = read(&mut output)? {
-                println!("{label} {}", summary(&sub));
+    let mut last = 0;
+    for _ in 0..2 {
+        let start = Instant::now();
+        write(&mut helper.input, &Request::Sample(kind.clone()))?;
+        let Signal::Ready(root) = next(&helper)? else {
+            anyhow::bail!("missing root")
+        };
+        println!(
+            "{kind} root {:?} (Windows labels in order) {}",
+            start.elapsed(),
+            summary(&root)
+        );
+        for item in &root.items {
+            if let Item::Row {
+                id,
+                label,
+                verb,
+                submenu: Some(_),
+                ..
+            } = item
+                && matches!(verb.as_str(), "arrange" | "view" | "groupby" | "New")
+            {
+                write(&mut helper.input, &Request::Open(*id))?;
+                if let Signal::Ready(sub) = next(&helper)? {
+                    println!("{label} {}", summary(&sub));
+                }
             }
         }
+        write(&mut helper.input, &Request::Dismiss)?;
+        ensure!(matches!(next(&helper)?, Signal::Idle), "not ready again");
+        last += 1;
     }
-    write(&mut input, &Request::Dismiss)?;
-    ensure!(child.wait()?.success());
+    println!("{last} menus from one helper");
     Ok(())
 }
 
@@ -341,6 +413,11 @@ const IDLE: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub enum Event {
+    /// The button is down there, so there may be a menu in a moment.
+    Soon {
+        x: i32,
+        y: i32,
+    },
     Show {
         session: Session,
         x: i32,
@@ -360,7 +437,7 @@ pub enum Event {
 #[derive(Clone, Debug)]
 pub struct Session {
     token: u64,
-    send: mpsc::Sender<Signal>,
+    send: mpsc::Sender<(u64, Signal)>,
     /// Decided once, by whoever is first: this menu is shown, or that of Windows.
     decided: Arc<OnceLock<Shown>>,
 }
@@ -394,7 +471,7 @@ impl Session {
         let (send, recv) = mpsc::channel();
         let heard = move || {
             recv.try_iter()
-                .map(|own| match own {
+                .map(|(_, own)| match own {
                     Signal::Open(id) => format!("open {id}"),
                     Signal::Choose(id) => format!("choose {id}"),
                     Signal::Dismiss => "dismiss".into(),
@@ -421,25 +498,26 @@ impl Session {
     pub fn claims(&self) -> bool {
         let ours = *self.decided.get_or_init(|| Shown::Ours) == Shown::Ours;
         if ours {
-            let _ = self.send.send(Signal::Shown);
+            let _ = self.send.send((self.token, Signal::Shown));
         }
         ours
     }
     pub fn open(&self, id: u32) {
-        let _ = self.send.send(Signal::Open(id));
+        let _ = self.send.send((self.token, Signal::Open(id)));
     }
     pub fn choose(&self, id: u32) {
-        let _ = self.send.send(Signal::Choose(id));
+        let _ = self.send.send((self.token, Signal::Choose(id)));
     }
     pub fn dismiss(&self) {
-        let _ = self.send.send(Signal::Dismiss);
+        let _ = self.send.send((self.token, Signal::Dismiss));
     }
     pub fn native(&self) {
-        let _ = self.send.send(Signal::Native);
+        let _ = self.send.send((self.token, Signal::Native));
     }
 }
 
 enum Signal {
+    Idle,
     Ready(Menu),
     Confirm,
     Done,
@@ -454,18 +532,33 @@ enum Signal {
 pub(super) struct Helper {
     child: Option<Child>,
     job: Option<Job>,
+    input: ChildStdin,
+    /// What the helper says, and the menu.
+    send: mpsc::Sender<(u64, Signal)>,
+    recv: mpsc::Receiver<(u64, Signal)>,
 }
 impl Helper {
     pub fn spawn() -> Result<Self> {
         let job = Job::new()?;
-        let child = Command::new(std::env::current_exe()?)
+        #[cfg(not(test))]
+        let program = std::env::current_exe()?;
+        #[cfg(test)]
+        let program = std::env::var_os("GLASS_HELPER").context("GLASS_HELPER")?;
+        let mut child = Command::new(program)
             .arg("--rightclick-helper")
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let process = HANDLE(child.as_raw_handle());
+        let input = child.stdin.take().context("stdin")?;
+        let mut output = BufReader::new(child.stdout.take().context("stdout")?);
+        let (send, recv) = mpsc::channel();
+        let reader = send.clone();
         let helper = Self {
+            input,
+            send,
+            recv,
             child: Some(child),
             job: Some(job),
         };
@@ -475,7 +568,41 @@ impl Helper {
                 process,
             )?;
         }
+        std::thread::Builder::new()
+            .name("shell replies".into())
+            .spawn(move || {
+                while let Ok((click, reply)) = read::<(u64, Reply)>(&mut output) {
+                    let last = matches!(reply, Reply::Done);
+                    let signal = match reply {
+                        Reply::Idle => Signal::Idle,
+                        Reply::Menu(menu) => Signal::Ready(menu),
+                        Reply::Confirm => Signal::Confirm,
+                        Reply::Done => Signal::Done,
+                        Reply::Unavailable => Signal::Failed,
+                    };
+                    // After a command the helper may stay for as long as a window of it is open.
+                    if reader.send((click, signal)).is_err() || last {
+                        return;
+                    }
+                }
+            })?;
         Ok(helper)
+    }
+
+    /// Puts the menu away. Whether it is ready for the next click.
+    fn rest(&mut self, click: u64) -> bool {
+        if self.child.is_none() || write(&mut self.input, &Request::Dismiss).is_err() {
+            return false;
+        }
+        let until = Instant::now() + Duration::from_millis(300);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.recv.recv_timeout(left) {
+                Ok((own, Signal::Idle)) if own == click => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
     }
 
     /// From now on it ends by itself. It may be copying files or have a window open, also when the
@@ -508,29 +635,32 @@ impl Drop for Helper {
 
 #[derive(Debug, PartialEq)]
 enum End {
+    /// Windows gets the click.
+    Replay,
+    /// Our menu was there, and that of Windows takes its place.
     Native,
     Close,
 }
 
 fn expired(visible: bool, waiting: bool) -> End {
-    if visible && !waiting {
-        End::Close
-    } else {
-        End::Native
+    match (visible, waiting) {
+        (false, _) => End::Replay,
+        (true, true) => End::Native,
+        (true, false) => End::Close,
     }
 }
 
+/// Gives the helper back if it can take the next click.
 pub(super) fn serve_click(
-    helper: Helper,
-    click: Click,
-    start: Instant,
-    stop: &AtomicBool,
+    mut helper: Helper,
+    press: &Press,
+    inbox: &Inbox,
     notify: &impl Fn(Event),
-) {
+) -> Option<Helper> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut offered = false;
-    let end = drive(helper, click, start, stop, token, |event| {
+    let end = drive(&mut helper, press, inbox, token, |event| {
         if matches!(event, Event::Show { .. }) {
             offered = true
         }
@@ -539,47 +669,30 @@ pub(super) fn serve_click(
     if offered {
         notify(Event::Closed { token });
     }
-    if !matches!(end, Ok(End::Close)) {
-        hook::native(click);
+    match end {
+        Ok(End::Close) => {}
+        Ok(End::Native) => hook::native(press.click),
+        Ok(End::Replay) | Err(_) => hook::replay(press),
     }
+    helper.rest(token).then_some(helper)
 }
 
 fn drive(
-    mut helper: Helper,
-    click: Click,
-    start: Instant,
-    stop: &AtomicBool,
+    helper: &mut Helper,
+    press: &Press,
+    inbox: &Inbox,
     token: u64,
     mut notify: impl FnMut(Event),
 ) -> Result<End> {
-    let child = helper.child.as_mut().unwrap();
-    let mut input = child.stdin.take().context("stdin")?;
-    let mut output = BufReader::new(child.stdout.take().context("stdout")?);
-    let (send, recv) = mpsc::channel();
-    let reader = send.clone();
-    std::thread::Builder::new()
-        .name("shell replies".into())
-        .spawn(move || {
-            while let Ok(reply) = read::<Reply>(&mut output) {
-                let signal = match reply {
-                    Reply::Idle => continue,
-                    Reply::Menu(menu) => Signal::Ready(menu),
-                    Reply::Confirm => Signal::Confirm,
-                    Reply::Done => {
-                        // The helper may stay for as long as a window of it is open.
-                        let _ = reader.send(Signal::Done);
-                        return;
-                    }
-                    Reply::Unavailable => break,
-                };
-                if reader.send(signal).is_err() {
-                    return;
-                }
-            }
-            let _ = reader.send(Signal::Failed);
-        })?;
-    write(&mut input, &Request::Start(click))?;
-    let mut limit = start + ROOT;
+    let click = press.click;
+    write(&mut helper.input, &Request::Start(token, click))?;
+    let mut limit = press.start + ROOT;
+    notify(Event::Soon {
+        x: click.x,
+        y: click.y,
+    });
+    // The menu, while the button is still down.
+    let mut ready = None;
     let mut offered = false;
     let decided = Decided(Arc::default());
     let mut visible = false;
@@ -588,15 +701,35 @@ fn drive(
     let mut choosing = false;
     let mut invoked = false;
     loop {
-        if stop.load(Ordering::Acquire) || !hook::current(click, offered) {
+        // Another click, or another window in front.
+        if press.gone() || inbox.calls() {
+            return Ok(End::Close);
+        }
+        if !hook::current(click, offered) {
             return Ok(if visible || decided.ours() {
                 End::Close
             } else {
-                End::Native
+                End::Replay
+            });
+        }
+        if !press.held()
+            && let Some(menu) = ready.take()
+        {
+            offered = true;
+            limit = Instant::now() + PRESENT;
+            notify(Event::Show {
+                session: Session {
+                    token,
+                    send: helper.send.clone(),
+                    decided: decided.0.clone(),
+                },
+                x: click.x,
+                y: click.y,
+                menu,
             });
         }
         let left = limit.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() && ready.is_none() {
             if offered && !visible && !decided.too_late() {
                 visible = true;
                 limit = Instant::now() + IDLE;
@@ -607,48 +740,32 @@ fn drive(
                 !invoked && (pending.is_some() || choosing),
             ));
         }
-        let signal = match recv.recv_timeout(left.min(Duration::from_millis(50))) {
-            Ok(signal) => signal,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(_) => return Ok(End::Native),
+        let pause = Duration::from_millis(if ready.is_some() { 3 } else { 25 });
+        let signal = match helper.recv.recv_timeout(pause) {
+            Ok((own, signal)) if own == token => signal,
+            // Of a menu before this one.
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {
+                ensure!(helper.child.is_none() || helper.alive(), "the helper ended");
+                continue;
+            }
+            Err(_) => return Ok(expired(visible, true)),
         };
-        if !hook::current(click, offered) || stop.load(Ordering::Acquire) {
-            return Ok(if visible || decided.ours() {
-                End::Close
-            } else {
-                End::Native
-            });
-        }
         match signal {
             // The menu of Windows would come after the command.
             Signal::Failed | Signal::Native if invoked => return Ok(End::Close),
-            Signal::Failed | Signal::Native => return Ok(End::Native),
+            Signal::Failed | Signal::Native => return Ok(expired(visible, true)),
             Signal::Done if invoked => return Ok(End::Close),
             Signal::Confirm if choosing && !invoked => {
                 // The helper checked the selection and can now own dialogs for as long
                 // as the command takes. Never replay a verb after this point.
                 helper.free();
-                write(&mut input, &Request::Invoke)?;
+                write(&mut helper.input, &Request::Invoke)?;
                 // Catch an immediate error or crash. A longer call may own a modal dialog.
                 invoked = true;
                 limit = Instant::now() + BRANCH;
             }
             _ if choosing => continue,
-            Signal::Ready(menu) if !offered => {
-                hook::let_go(click);
-                offered = true;
-                limit = Instant::now() + PRESENT;
-                notify(Event::Show {
-                    session: Session {
-                        token,
-                        send: send.clone(),
-                        decided: decided.0.clone(),
-                    },
-                    x: click.x,
-                    y: click.y,
-                    menu,
-                });
-            }
+            Signal::Ready(menu) if !offered => ready = Some(menu),
             Signal::Shown if !visible => {
                 visible = true;
                 limit = Instant::now() + IDLE;
@@ -662,27 +779,22 @@ fn drive(
                 next = (pending != Some(id)).then_some(id);
             }
             Signal::Choose(id) if visible => {
-                write(&mut input, &Request::Choose(id))?;
+                hook::bring(click);
+                if let Some(child) = &helper.child {
+                    let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+                }
+                write(&mut helper.input, &Request::Choose(id))?;
                 choosing = true;
                 limit = Instant::now() + BRANCH;
                 next = None;
             }
-            Signal::Dismiss => {
-                let _ = write(&mut input, &Request::Dismiss);
-                for _ in 0..10 {
-                    if !helper.alive() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                return Ok(End::Close);
-            }
+            Signal::Dismiss => return Ok(End::Close),
             _ => {}
         }
         if pending.is_none()
             && let Some(id) = next.take()
         {
-            write(&mut input, &Request::Open(id))?;
+            write(&mut helper.input, &Request::Open(id))?;
             pending = Some(id);
             limit = Instant::now() + BRANCH;
         }
@@ -696,7 +808,7 @@ mod tests {
     fn timeouts_restore_windows_except_after_idle_dismissal() {
         assert_eq!(
             expired(false, false),
-            End::Native,
+            End::Replay,
             "no root or UI acknowledgement"
         );
         assert_eq!(expired(true, true), End::Native, "hung extension");
@@ -710,7 +822,8 @@ mod tests {
         unsafe { OleInitialize(None)? };
         let folder = tempfile::tempdir()?;
         let source = view::sample(folder.path(), "file")?;
-        let held = Held::new()?;
+        hold()?;
+        let before = HOLDS.load(Ordering::Acquire);
         let info = windows::Win32::UI::Shell::CMINVOKECOMMANDINFO {
             cbSize: size_of::<windows::Win32::UI::Shell::CMINVOKECOMMANDINFO>() as u32,
             fMask: windows::Win32::UI::Shell::SEE_MASK_NOASYNC,
@@ -757,7 +870,7 @@ mod tests {
             }
             false
         });
-        held.wait();
+        wait(before);
         println!("let go after {:?}", start.elapsed());
         assert!(closer.is_finished(), "it did not wait for the window");
         assert!(closer.join().unwrap(), "no window stayed");
@@ -817,9 +930,9 @@ mod tests {
         assert!(session.claims());
         session.open(11);
         session.choose(12);
-        assert!(matches!(rx.recv(), Ok(Signal::Shown)));
-        assert!(matches!(rx.recv(), Ok(Signal::Open(11))));
-        assert!(matches!(rx.recv(), Ok(Signal::Choose(12))));
+        assert!(matches!(rx.recv(), Ok((1, Signal::Shown))));
+        assert!(matches!(rx.recv(), Ok((1, Signal::Open(11)))));
+        assert!(matches!(rx.recv(), Ok((1, Signal::Choose(12)))));
         drop(rx);
         session.dismiss();
     }

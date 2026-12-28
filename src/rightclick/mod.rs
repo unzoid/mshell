@@ -3,6 +3,8 @@ mod broker;
 mod context;
 mod hook;
 mod host;
+#[cfg(test)]
+mod live;
 mod policy;
 mod shell;
 mod view;
@@ -41,8 +43,10 @@ pub enum Submenu {
     Now(Menu),
 }
 
-#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 struct Click {
+    /// The window that was in front.
+    front: isize,
     root: isize,
     view: isize,
     target: isize,

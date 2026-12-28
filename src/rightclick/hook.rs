@@ -1,18 +1,18 @@
 use super::{
     Click,
-    broker::{self, Event},
-    policy::{self, Gesture, Hit},
+    broker::{self, Event, Helper},
+    policy::{self, Gesture, Hit, Owed, Up},
 };
 use std::{
     cell::{Cell, RefCell},
     io,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -33,24 +33,54 @@ use windows::{
     core::PWSTR,
 };
 
-#[derive(Clone, Copy, PartialEq)]
-struct Front {
-    hwnd: HWND,
-    pid: u32,
-    desktop: bool,
-    threshold: (u32, u32),
+/// A click that Windows doesn't know of. The menu is asked for while the button is still down.
+pub(super) struct Press {
+    pub click: Click,
+    pub start: Instant,
+    state: AtomicU8,
+}
+const HELD: u8 = 0;
+const UP: u8 = 1;
+const GONE: u8 = 2;
+impl Press {
+    pub fn held(&self) -> bool {
+        self.state.load(Ordering::Acquire) == HELD
+    }
+    /// It was no click for a menu after all.
+    pub fn gone(&self) -> bool {
+        self.state.load(Ordering::Acquire) == GONE
+    }
 }
 
-struct Pending {
-    click: Click,
-    start: Instant,
-    accepted: mpsc::Receiver<()>,
+#[derive(Default)]
+struct Orders {
+    next: Option<Arc<Press>>,
+    warm: bool,
+    stop: bool,
+}
+
+/// What the listener wants from the thread that has the helper. The newest click counts.
+#[derive(Default)]
+pub(super) struct Inbox {
+    orders: Mutex<Orders>,
+    bell: Condvar,
+}
+impl Inbox {
+    fn tell(&self, act: impl FnOnce(&mut Orders)) {
+        act(&mut self.orders.lock().unwrap());
+        self.bell.notify_all();
+    }
+    /// Whether the menu that is there now has to go.
+    pub fn calls(&self) -> bool {
+        let own = self.orders.lock().unwrap();
+        own.stop || own.next.is_some()
+    }
 }
 
 thread_local! {
-    static FRONT: Cell<Option<Front>> = const { Cell::new(None) };
-    static GESTURE: RefCell<Gesture> = RefCell::default();
-    static CLICKS: RefCell<Option<SyncSender<Option<Pending>>>> = const { RefCell::new(None) };
+    static GESTURE: Cell<Gesture> = const { Cell::new(Gesture::None) };
+    static PRESS: RefCell<Option<Arc<Press>>> = const { RefCell::new(None) };
+    static INBOX: RefCell<Option<Arc<Inbox>>> = const { RefCell::new(None) };
 }
 
 fn class(hwnd: HWND) -> String {
@@ -144,45 +174,35 @@ fn fullscreen(hwnd: HWND) -> bool {
     }
 }
 
-fn front() -> Option<Front> {
+/// Never while something covers the screen, and never while the game runs.
+fn listens(game: bool) -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
-        let desktop = match class(hwnd).as_str() {
-            "Progman" | "WorkerW" => true,
-            "CabinetWClass" | "ExploreWClass" => false,
-            _ => return None,
-        };
-        let id = pid(hwnd);
-        let shell = !desktop || id == pid(GetShellWindow());
-        let covered = (!desktop && fullscreen(hwnd))
-            || SHQueryUserNotificationState().ok() != Some(QUNS_ACCEPTS_NOTIFICATIONS);
-        if !policy::listen(shell, explorer(id), covered) {
-            return None;
-        }
-        let dpi = GetDpiForWindow(hwnd);
-        let metric = |which| GetSystemMetricsForDpi(which, dpi).max(1) as u32;
-        Some(Front {
-            hwnd,
-            pid: id,
-            desktop,
-            threshold: (metric(SM_CXDRAG), metric(SM_CYDRAG)),
-        })
+        let desktop = matches!(class(hwnd).as_str(), "Progman" | "WorkerW");
+        !game
+            && (desktop || !fullscreen(hwnd))
+            && SHQueryUserNotificationState().ok() == Some(QUNS_ACCEPTS_NOTIFICATIONS)
     }
 }
 
-fn hit(front: Front, pt: POINT) -> Option<Click> {
+/// The list of files at this point, and how far a click may move.
+fn hit(pt: POINT) -> Option<(Click, (u32, u32))> {
     unsafe {
-        if GetForegroundWindow() != front.hwnd || (!front.desktop && fullscreen(front.hwnd)) {
-            return None;
-        }
         let target = WindowFromPoint(pt);
-        if pid(target) != front.pid {
+        if !matches!(
+            class(target).as_str(),
+            "SysListView32" | "DirectUIHWND" | "SHELLDLL_DefView"
+        ) {
             return None;
         }
         let root = GetAncestor(target, GA_ROOT);
-        if root != front.hwnd
-            && !(front.desktop && matches!(class(root).as_str(), "Progman" | "WorkerW"))
-        {
+        let id = pid(target);
+        let desktop = match class(root).as_str() {
+            "Progman" | "WorkerW" => id == pid(GetShellWindow()),
+            "CabinetWClass" | "ExploreWClass" => false,
+            _ => return None,
+        };
+        if (!desktop && fullscreen(root)) || !explorer(id) {
             return None;
         }
         let mut gui = GUITHREADINFO {
@@ -193,7 +213,7 @@ fn hit(front: Front, pt: POINT) -> Option<Click> {
         let mut parent = target;
         for step in 0..8 {
             // With the icons of the desktop hidden there is no list in front of the view.
-            if step > 0 || !front.desktop {
+            if step > 0 || !desktop {
                 if parent == root {
                     break;
                 }
@@ -217,15 +237,21 @@ fn hit(front: Front, pt: POINT) -> Option<Click> {
                         ),
                     captured_elsewhere: !gui.hwndCapture.is_invalid() && gui.hwndCapture != target,
                 };
-                return hit.eligible().then_some(Click {
-                    root: front.hwnd.0 as isize,
+                let dpi = GetDpiForWindow(root);
+                let metric = |which| GetSystemMetricsForDpi(which, dpi).max(1) as u32;
+                let click = Click {
+                    front: GetForegroundWindow().0 as isize,
+                    root: root.0 as isize,
                     view: parent.0 as isize,
                     target: target.0 as isize,
-                    pid: front.pid,
-                    desktop: front.desktop,
+                    pid: id,
+                    desktop,
                     x: pt.x,
                     y: pt.y,
-                });
+                };
+                return hit
+                    .eligible()
+                    .then(|| (click, (metric(SM_CXDRAG), metric(SM_CYDRAG))));
             }
         }
         None
@@ -253,68 +279,75 @@ fn modified() -> bool {
     .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
 }
 
-fn mouse(message: u32, event: &MSLLHOOKSTRUCT) -> bool {
-    let Some(front) = FRONT.get() else {
-        return false;
-    };
-    let pt = event.pt;
-    if message == WM_MOUSEMOVE {
-        GESTURE.with_borrow_mut(|g| g.moved(pt.x, pt.y, front.threshold));
-        return false;
-    }
-    if !matches!(message, WM_RBUTTONDOWN | WM_RBUTTONUP) {
-        GESTURE.set(Gesture::default());
-        return false;
-    }
-    let skip = !policy::physical(event.flags, event.dwExtraInfo) || modified();
-    let target = if skip { None } else { hit(front, pt) };
-    if message == WM_RBUTTONDOWN {
-        GESTURE.with_borrow_mut(|g| g.down(target, skip));
-        return false;
-    }
-    let Some(click) = GESTURE.with_borrow_mut(|g| g.up(target, skip, front.threshold)) else {
-        return false;
-    };
-    // Never queue a second click behind a slow extension.
-    let (release, accepted) = mpsc::channel();
-    let pending = Pending {
-        click,
-        start: Instant::now(),
-        accepted,
-    };
-    if !CLICKS.with_borrow(|tx| {
-        tx.as_ref()
-            .is_some_and(|tx| tx.try_send(Some(pending)).is_ok())
-    }) {
-        return false;
-    }
-    // Explorer got the down for selection and drag detection. If we can't end capture
-    // on its thread, pass the matching up and cancel the reservation.
-    unsafe {
-        PostMessageW(
-            Some(HWND(click.target as _)),
-            WM_CANCELMODE,
-            WPARAM(0),
-            LPARAM(0),
-        )
-        .is_ok()
-            && release.send(()).is_ok()
+fn settle(state: u8) {
+    if let Some(own) = PRESS.take() {
+        own.state.store(state, Ordering::Release);
+        INBOX.with_borrow(|own| {
+            if let Some(own) = own {
+                own.bell.notify_all();
+            }
+        });
     }
 }
 
-/// A right click beside the window in front first brings Explorer there, and only then this listens.
-/// So the button may be down by now.
-fn catch_up() {
-    let mut pt = POINT::default();
-    let down = unsafe {
-        let _ = GetCursorPos(&mut pt);
-        GetAsyncKeyState(VK_RBUTTON.0.into()) < 0
-    };
-    if down && let Some(front) = FRONT.get() {
-        let skip = modified();
-        let target = if skip { None } else { hit(front, pt) };
-        GESTURE.with_borrow_mut(|g| g.down(target, skip));
+/// Windows gets what was held back, once this one is through.
+fn give_back() {
+    settle(GONE);
+    unsafe {
+        let _ = PostThreadMessageW(GetCurrentThreadId(), GIVE, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Whether to hold it back.
+fn mouse(message: u32, event: &MSLLHOOKSTRUCT) -> bool {
+    // Also what this gives back.
+    let tried = cfg!(test) && event.dwExtraInfo == TRIED;
+    if !tried && !policy::physical(event.flags, event.dwExtraInfo) {
+        return false;
+    }
+    let mut own = GESTURE.get();
+    let holds = match message {
+        WM_MOUSEMOVE => {
+            if own.moved(event.pt.x, event.pt.y) {
+                give_back();
+            }
+            false
+        }
+        WM_RBUTTONDOWN => {
+            let target = if modified() { None } else { hit(event.pt) };
+            let holds = own.down(target);
+            if holds && let Some((click, _)) = target {
+                let press = Arc::new(Press {
+                    click,
+                    start: Instant::now(),
+                    state: AtomicU8::new(HELD),
+                });
+                PRESS.set(Some(press.clone()));
+                INBOX.with_borrow(|own| {
+                    if let Some(own) = own {
+                        own.tell(|own| own.next = Some(press));
+                    }
+                });
+            }
+            holds
+        }
+        WM_RBUTTONUP => match own.up() {
+            Up::Pass => false,
+            Up::Late => true,
+            Up::Ours(_) => {
+                settle(UP);
+                true
+            }
+        },
+        _ => {
+            if own.give_back() {
+                give_back();
+            }
+            false
+        }
+    };
+    GESTURE.set(own);
+    holds
 }
 
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -324,7 +357,69 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-const CHANGE: u32 = WM_APP + 1;
+fn press(own: Owed) {
+    let button = |how| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: how,
+                ..Default::default()
+            },
+        },
+    };
+    let all = [button(MOUSEEVENTF_RIGHTDOWN), button(MOUSEEVENTF_RIGHTUP)];
+    let count = if own == Owed::Down { 1 } else { 2 };
+    unsafe {
+        SendInput(&all[..count], size_of::<INPUT>() as i32);
+    }
+}
+
+/// The clicks of a test.
+const TRIED: usize = 0x6c61_7373;
+const GIVE: u32 = WM_APP + 1;
+/// Whether to listen.
+const LISTEN: u32 = WM_APP + 2;
+const CHANGE: u32 = WM_APP + 3;
+
+/// All mouse input waits for this thread, so it does nothing else.
+fn run(inbox: Arc<Inbox>, ready: mpsc::Sender<u32>) {
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        INBOX.set(Some(inbox));
+        let _ = ready.send(GetCurrentThreadId());
+        let mut mouse = None;
+        let end = |mouse: &mut Option<HHOOK>| {
+            // Nothing is given back, as it could go to a game.
+            GESTURE.set(Gesture::None);
+            settle(GONE);
+            if let Some(old) = mouse.take() {
+                let _ = UnhookWindowsHookEx(old);
+            }
+        };
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            match msg.message {
+                GIVE => {
+                    let mut own = GESTURE.get();
+                    let owed = own.owed();
+                    GESTURE.set(own);
+                    if let Some(own) = owed {
+                        press(own);
+                    }
+                }
+                LISTEN if msg.wParam.0 == 0 => end(&mut mouse),
+                LISTEN if mouse.is_none() => {
+                    mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(hook), None, 0).ok();
+                }
+                _ => {}
+            }
+        }
+        end(&mut mouse);
+    }
+}
+
 unsafe extern "system" fn changed(
     _: HWINEVENTHOOK,
     _: u32,
@@ -339,11 +434,8 @@ unsafe extern "system" fn changed(
     }
 }
 
-fn run(
-    tx: SyncSender<Option<Pending>>,
-    warm: Arc<AtomicBool>,
-    ready: mpsc::Sender<io::Result<u32>>,
-) {
+/// Tells the other thread when to listen. What this asks can take a moment.
+fn look(listener: u32, inbox: Arc<Inbox>, ready: mpsc::Sender<u32>) {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mut msg = MSG::default();
@@ -357,136 +449,104 @@ fn run(
             0,
             WINEVENT_OUTOFCONTEXT,
         );
-        if watch.is_invalid() {
-            let _ = ready.send(Err(io::Error::last_os_error()));
-            return;
-        }
-        CLICKS.set(Some(tx));
-        let _ = ready.send(Ok(GetCurrentThreadId()));
-        let mut mouse = None;
-        let mut timer = 0;
-        'all: loop {
-            let next = front();
-            if FRONT.replace(next) != next || mouse.is_none() {
-                GESTURE.set(Gesture::default());
-                if let Some(old) = mouse.take() {
-                    let _ = UnhookWindowsHookEx(old);
-                }
-                if next.is_some() {
-                    mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(hook), None, 0).ok();
-                    catch_up();
-                }
+        // A window can grow over the screen without another one coming in front.
+        let timer = SetTimer(None, 0, 1000, None);
+        let _ = ready.send(GetCurrentThreadId());
+        let mut before = false;
+        let mut game = genie::game_running();
+        loop {
+            let now = listens(game);
+            if now != before {
+                before = now;
+                let _ = PostThreadMessageW(listener, LISTEN, WPARAM(now as usize), LPARAM(0));
+                inbox.tell(|own| own.warm = now);
             }
-            if warm.swap(mouse.is_some(), Ordering::AcqRel) != mouse.is_some() {
-                CLICKS.with_borrow(|tx| {
-                    if let Some(tx) = tx {
-                        let _ = tx.try_send(None);
-                    }
-                });
+            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                break;
             }
-            // F11 can change coverage without changing foreground windows.
-            if timer != 0
-                && !matches!(
-                    class(GetForegroundWindow()).as_str(),
-                    "CabinetWClass" | "ExploreWClass"
-                )
-            {
-                let _ = KillTimer(None, timer);
-                timer = 0;
-            } else if timer == 0
-                && matches!(
-                    class(GetForegroundWindow()).as_str(),
-                    "CabinetWClass" | "ExploreWClass"
-                )
-            {
-                timer = SetTimer(None, 0, 300, None);
-            }
-            loop {
-                if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                    break 'all;
-                }
-                // The mouse waits for this thread, so the timer only asks what is quick to answer.
-                let same = msg.message == WM_TIMER
-                    && FRONT.get().is_some_and(|own| {
-                        own.hwnd == GetForegroundWindow() && (own.desktop || !fullscreen(own.hwnd))
-                    });
-                if !same {
-                    break;
-                }
+            if msg.message == CHANGE {
+                game = genie::game_running();
             }
         }
-        if let Some(old) = mouse {
-            let _ = UnhookWindowsHookEx(old);
-        }
-        if timer != 0 {
-            let _ = KillTimer(None, timer);
-        }
+        let _ = KillTimer(None, timer);
         let _ = UnhookWinEvent(watch);
     }
 }
 
+/// Whether the click still is what it was, with nothing else in front.
 pub(super) fn current(click: Click, allow_popup: bool) -> bool {
     unsafe {
-        let foreground = GetForegroundWindow();
+        let front = GetForegroundWindow();
         let target = HWND(click.target as _);
         pid(target) == click.pid
             && within(HWND(click.view as _), target)
             && IsWindowVisible(target).as_bool()
-            && ((foreground.0 as isize == click.root && (click.desktop || !fullscreen(foreground)))
-                // The desktop has two such windows, and a click can bring the other one in front.
+            // There is none for a moment while it changes.
+            && (front.is_invalid()
+                || [click.front, click.root].contains(&(front.0 as isize))
+                // The desktop has two such windows.
                 || (click.desktop
-                    && pid(foreground) == click.pid
-                    && matches!(class(foreground).as_str(), "Progman" | "WorkerW"))
-                || (allow_popup && pid(foreground) == GetCurrentProcessId()))
+                    && pid(front) == click.pid
+                    && matches!(class(front).as_str(), "Progman" | "WorkerW"))
+                || (allow_popup && pid(front) == GetCurrentProcessId()))
     }
 }
 
-/// On a quick click Explorer may have got the message to end its capture before the button.
-pub(super) fn let_go(click: Click) {
+/// Explorer comes in front before it does something, as with a click of its own. Windows allows it
+/// after a click in the menu.
+pub(super) fn bring(click: Click) {
     unsafe {
-        let target = HWND(click.target as _);
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(GetWindowThreadProcessId(target, None), &mut gui).is_ok()
-            && gui.hwndCapture == target
-        {
-            let _ = PostMessageW(Some(target), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        if GetForegroundWindow().0 as isize != click.root {
+            let _ = SetForegroundWindow(HWND(click.root as _));
         }
     }
 }
 
+/// The menu of Windows, instead of the one that was there.
 pub(super) fn native(click: Click) {
-    let_go(click);
     if !current(click, true) {
         return;
     }
+    bring(click);
     let hwnd = HWND(click.target as _);
     let point = (click.x as u16 as u32) | ((click.y as u16 as u32) << 16);
+    let (w, l) = (WPARAM(hwnd.0 as usize), LPARAM(point as isize));
     unsafe {
-        if PostMessageW(
-            Some(hwnd),
-            WM_CONTEXTMENU,
-            WPARAM(hwnd.0 as usize),
-            LPARAM(point as isize),
-        )
-        .is_err()
-        {
-            let _ = PostMessageW(
-                Some(HWND(click.view as _)),
-                WM_CONTEXTMENU,
-                WPARAM(hwnd.0 as usize),
-                LPARAM(point as isize),
-            );
+        if PostMessageW(Some(hwnd), WM_CONTEXTMENU, w, l).is_err() {
+            let _ = PostMessageW(Some(HWND(click.view as _)), WM_CONTEXTMENU, w, l);
+        }
+    }
+}
+
+/// There is no menu, so Windows gets the click after all.
+pub(super) fn replay(own: &Press) {
+    while own.held() && own.start.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(4));
+    }
+    let click = own.click;
+    if own.held() || own.gone() || !current(click, false) {
+        return;
+    }
+    unsafe {
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&mut at);
+        if WindowFromPoint(click.point()).0 as isize != click.target {
+            return;
+        }
+        let away = at != click.point();
+        if away {
+            let _ = SetCursorPos(click.x, click.y);
+        }
+        press(Owed::Click);
+        if away {
+            let _ = SetCursorPos(at.x, at.y);
         }
     }
 }
 
 pub struct Listener {
-    id: u32,
-    thread: Option<JoinHandle<()>>,
-    stop: Arc<AtomicBool>,
+    inbox: Arc<Inbox>,
+    threads: Vec<(u32, JoinHandle<()>)>,
 }
 impl Listener {
     /// Start once, only on the real desktop when the setting is enabled.
@@ -494,63 +554,87 @@ impl Listener {
         if super::testing() {
             return Err(io::Error::other("not in a test"));
         }
-        let (tx, rx) = mpsc::sync_channel::<Option<Pending>>(0);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let warm = Arc::new(AtomicBool::new(false));
-        let wanted = warm.clone();
+        Self::begin(notify)
+    }
+
+    fn begin(notify: impl Fn(Event) + Send + 'static) -> io::Result<Self> {
+        let mut own = Self {
+            inbox: Arc::default(),
+            threads: Vec::new(),
+        };
+        let inbox = own.inbox.clone();
         thread::Builder::new()
             .name("shell menus".into())
-            .spawn(move || {
-                let mut idle = None;
-                loop {
-                    if !wanted.load(Ordering::Acquire) {
-                        idle = None;
-                    } else if idle
-                        .as_mut()
-                        .is_none_or(|own: &mut broker::Helper| !own.alive())
-                    {
-                        idle = broker::Helper::spawn().ok();
-                    }
-                    match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-                        Ok(Some(pending)) if pending.accepted.recv().is_ok() => {
-                            if let Some(helper) = idle.take() {
-                                broker::serve_click(
-                                    helper,
-                                    pending.click,
-                                    pending.start,
-                                    &stopped,
-                                    &notify,
-                                );
-                            } else {
-                                native(pending.click);
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        _ => {}
-                    }
-                }
-            })?;
+            .spawn(move || work(&inbox, &notify))?;
+        let inbox = own.inbox.clone();
+        let listener = own.thread("shell clicks", move |ready| run(inbox, ready))?;
+        let inbox = own.inbox.clone();
+        own.thread("shell front", move |ready| look(listener, inbox, ready))?;
+        Ok(own)
+    }
+
+    fn thread(
+        &mut self,
+        name: &str,
+        does: impl FnOnce(mpsc::Sender<u32>) + Send + 'static,
+    ) -> io::Result<u32> {
         let (ready, wait) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("shell clicks".into())
-            .spawn(move || run(tx, warm, ready))?;
-        let id = wait.recv().map_err(io::Error::other)??;
-        Ok(Self {
-            id,
-            thread: Some(thread),
-            stop,
-        })
+            .name(name.into())
+            .spawn(move || does(ready))?;
+        let id = wait.recv().map_err(io::Error::other)?;
+        self.threads.push((id, thread));
+        Ok(id)
+    }
+}
+
+/// Has the helper, which is ready before the click.
+fn work(inbox: &Inbox, notify: &impl Fn(Event)) {
+    let mut helper: Option<Helper> = None;
+    loop {
+        let (press, warm) = {
+            let mut own = inbox.orders.lock().unwrap();
+            if own.next.is_none() && !own.stop {
+                own = inbox
+                    .bell
+                    .wait_timeout(own, Duration::from_secs(1))
+                    .unwrap()
+                    .0;
+            }
+            if own.stop {
+                return;
+            }
+            (own.next.take(), own.warm)
+        };
+        if !warm && press.is_none() {
+            helper = None;
+            continue;
+        }
+        if helper.as_mut().is_none_or(|own| !own.alive()) {
+            helper = Helper::spawn()
+                .inspect_err(|err| eprintln!("No helper for menus: {err}"))
+                .ok();
+        }
+        if let Some(press) = press {
+            helper = match helper.take() {
+                Some(own) => broker::serve_click(own, &press, inbox, notify),
+                None => {
+                    replay(&press);
+                    None
+                }
+            };
+        }
     }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        unsafe {
-            let _ = PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-        if let Some(thread) = self.thread.take() {
+        self.inbox.tell(|own| own.stop = true);
+        // First the one that tells the other.
+        while let Some((id, thread)) = self.threads.pop() {
+            unsafe {
+                let _ = PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
             let _ = thread.join();
         }
     }
@@ -559,6 +643,107 @@ impl Drop for Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clicks twice with the real mouse on a piece of the desktop in sight, for some two seconds.
+    /// `GLASS_HELPER` is the program that has the helper.
+    #[test]
+    #[ignore = "takes the mouse"]
+    fn windows_never_takes_the_button_for_held() {
+        let menus = || unsafe {
+            let own = FindWindowExW(None, None, windows::core::w!("#32768"), None);
+            own.is_ok_and(|own| IsWindowVisible(own).as_bool())
+        };
+        let button = |how| unsafe {
+            let own = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: how,
+                        dwExtraInfo: TRIED,
+                        ..Default::default()
+                    },
+                },
+            };
+            assert_eq!(SendInput(&[own], size_of::<INPUT>() as i32), 1);
+        };
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let (send, events) = mpsc::channel();
+        let listener = Listener::begin(move |own| {
+            let _ = send.send((Instant::now(), own));
+        });
+        let _listener = listener.unwrap();
+        // The helper loads its extensions.
+        thread::sleep(Duration::from_millis(900));
+        let at = crate::rightclick::view::in_sight().expect("no desktop in sight");
+        let mut before = POINT::default();
+        unsafe {
+            GetCursorPos(&mut before).unwrap();
+            SetCursorPos(at.x, at.y).unwrap();
+        }
+        let mut said = Vec::new();
+        for round in 0..2 {
+            button(MOUSEEVENTF_RIGHTDOWN);
+            thread::sleep(Duration::from_millis(70));
+            button(MOUSEEVENTF_RIGHTUP);
+            let up = Instant::now();
+            let shown = loop {
+                match events.recv_timeout(Duration::from_millis(900)) {
+                    Ok((when, Event::Show { session, menu, .. })) => {
+                        break Some((when, session, menu));
+                    }
+                    Ok(_) => {}
+                    Err(_) => break None,
+                }
+            };
+            let held = unsafe { GetAsyncKeyState(VK_RBUTTON.0.into()) } < 0;
+            said.push(format!(
+                "{round}: button held {held}, menu of Windows {}",
+                menus()
+            ));
+            if let Some((when, session, menu)) = shown {
+                let rows = menu.items.len();
+                said.push(format!(
+                    "  ours after {:?}, {rows} rows",
+                    when.saturating_duration_since(up)
+                ));
+                assert!(session.claims());
+                if round == 0 {
+                    session.dismiss();
+                } else {
+                    session.native();
+                    thread::sleep(Duration::from_millis(400));
+                    said.push(format!("  asked for the one of Windows: {}", menus()));
+                    unsafe {
+                        let own = FindWindowExW(None, None, windows::core::w!("#32768"), None);
+                        if let Ok(own) = own {
+                            let _ = PostMessageW(
+                                Some(own),
+                                WM_KEYDOWN,
+                                WPARAM(VK_ESCAPE.0 as usize),
+                                LPARAM(0),
+                            );
+                            let _ = PostMessageW(
+                                Some(GetShellWindow()),
+                                WM_CANCELMODE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            } else {
+                said.push("  ours never came".into());
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        let _ = unsafe { SetCursorPos(before.x, before.y) };
+        println!("{}", said.join("\n"));
+        assert!(
+            !said
+                .iter()
+                .any(|own| own.contains("held true") || own.contains("never"))
+        );
+    }
 
     /// Only asks, and only what the shell asks when Explorer comes in front.
     #[test]
