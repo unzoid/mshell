@@ -1,6 +1,6 @@
 //! Everything on the screen that has to be where the Dock was drawn: its live pictures of windows,
 //! the window that takes the mouse, the part of the desktop that is read, and windows that fly.
-use super::{thumbs::Thumbs, view::Laid};
+use super::{screen, thumbs::Thumbs, view::Laid};
 use crate::{
     backdrop::{BackdropEngine, CaptureRect},
     overlay,
@@ -30,6 +30,8 @@ pub struct Air {
     pub scale: f64,
     /// The mouse belongs to the Dock wherever it is.
     pub grabs: bool,
+    /// Where it does otherwise.
+    pub mat: CaptureRect,
     /// Nothing of the Dock is on the screen.
     pub gone: bool,
     input: HWND,
@@ -55,6 +57,7 @@ impl Air {
             place: CaptureRect::default(),
             scale: 1.,
             grabs: false,
+            mat: CaptureRect::default(),
             gone: true,
             input,
             fly,
@@ -103,26 +106,36 @@ impl Air {
         let (left, right) = (pixels(laid.platter.min_x()), pixels(laid.platter.max_x()));
         let below = self.place.h as i32;
         let top = pixels(laid.top).min(below - 2);
-        self.take_mouse(CaptureRect {
+        self.mat = CaptureRect {
             x: self.place.x + left,
             y: self.place.y + top,
             w: (right - left).max(1) as u32,
             h: (below - top) as u32,
-        });
+        };
+        if !self.grabs {
+            self.take_mouse(self.mat);
+        }
         self.read(laid, below);
     }
 
     fn take_mouse(&mut self, mouse: CaptureRect) {
-        if !self.grabs && self.mouse != mouse {
+        if self.mouse != mouse {
             self.mouse = mouse;
             let _ = overlay::put(self.input, None, mouse, SWP_NOACTIVATE | SWP_NOZORDER);
         }
     }
 
     /// Gives the mouse to the Dock wherever it is.
-    pub fn grab(&mut self, all: CaptureRect) {
-        (self.grabs, self.mouse) = (true, all);
-        let _ = overlay::put(self.input, None, all, SWP_NOACTIVATE | SWP_NOZORDER);
+    pub fn grab(&mut self) {
+        self.grabs = true;
+        self.take_mouse(screen::everything());
+    }
+
+    pub fn let_go(&mut self) {
+        if self.grabs {
+            self.grabs = false;
+            self.take_mouse(self.mat);
+        }
     }
 
     /// Reads the desktop below the Dock, in steps so that this doesn't change with every frame.

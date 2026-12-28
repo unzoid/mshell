@@ -23,14 +23,23 @@ use windows::{
 thread_local! {
     static CLIENTS: RefCell<HashMap<usize,Weak<RefCell<State>>>>=RefCell::default();
 }
+const AGAIN: usize = 1;
+
 unsafe extern "system" fn dispatch(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if msg != WM_APP {
-        return unsafe { DefWindowProcW(h, msg, w, l) };
+    match msg {
+        WM_APP => {}
+        WM_TIMER => unsafe {
+            let _ = KillTimer(Some(h), AGAIN);
+        },
+        _ => return unsafe { DefWindowProcW(h, msg, w, l) },
     }
     let state = CLIENTS.with(|map| map.borrow().get(&(h.0 as usize)).and_then(Weak::upgrade));
-    if let Some(state) = state
-        && let Ok(mut s) = state.try_borrow_mut()
-    {
+    if let Some(state) = state {
+        let Ok(mut s) = state.try_borrow_mut() else {
+            // Windows hands out messages while a flight begins. Without this one nothing would move.
+            unsafe { SetTimer(Some(h), AGAIN, 10, None) };
+            return LRESULT(0);
+        };
         let callbacks = s.tick();
         if !s.active.is_empty() {
             s.clock.request();

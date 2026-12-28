@@ -34,6 +34,13 @@ pub struct CaptureRect {
     pub h: u32,
 }
 
+impl CaptureRect {
+    pub fn has(&self, (x, y): (i32, i32)) -> bool {
+        let (x, y) = (x - self.x, y - self.y);
+        x >= 0 && y >= 0 && x < self.w as i32 && y < self.h as i32
+    }
+}
+
 #[derive(Default)]
 struct CaptureTarget {
     /// Feed the next callback writes into, and the screen rectangle it covers.
@@ -310,8 +317,16 @@ impl crate::overlay::FrameSource for BackdropFeed {
     }
 }
 
+/// Who has a panel open. One closes while another opens, and then the picture is the other's.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reader {
+    Bar,
+    Dock,
+}
+
 struct Control {
     active: bool,
+    reader: Reader,
     shutdown: bool,
     rect: CaptureRect,
     /// Excluded HWNDs stored as `usize` for `Send`.
@@ -344,6 +359,7 @@ impl BackdropEngine {
         let sync = Arc::new((
             Mutex::new(Control {
                 active: false,
+                reader: Reader::Bar,
                 shutdown: false,
                 rect: CaptureRect::default(),
                 hidden: Vec::new(),
@@ -405,11 +421,17 @@ impl BackdropEngine {
     /// Synchronously capture `rect` right now so frame 0 has the exact live backdrop. Of a tall
     /// one this is the part at the edge of the screen, and the rest follows with the next frames.
     /// `keep_polling` controls whether periodic background refresh stays active afterward.
-    pub fn capture_now(&self, rect: CaptureRect, keep_polling: bool) -> Result<u64> {
+    pub fn capture_now(
+        &self,
+        reader: Reader,
+        rect: CaptureRect,
+        keep_polling: bool,
+    ) -> Result<u64> {
         ensure!(rect.w > 0 && rect.h > 0, "capture rect must be non-empty");
         let (lock, wake_cv, done_cv) = &*self.sync;
         let mut ctrl = lock.lock().unwrap();
         ctrl.rect = rect;
+        ctrl.reader = reader;
         ctrl.active = keep_polling;
         ctrl.sync_req += 1;
         let target_req = ctrl.sync_req;
@@ -433,10 +455,11 @@ impl BackdropEngine {
         wake.notify_one();
     }
 
-    pub fn set_active(&self, active: bool) {
+    /// Only does something for the last one that captured.
+    pub fn set_active(&self, reader: Reader, active: bool) {
         let (lock, wake_cv, _) = &*self.sync;
         let mut ctrl = lock.lock().unwrap();
-        if ctrl.active != active {
+        if ctrl.reader == reader && ctrl.active != active {
             ctrl.active = active;
             if !active {
                 ctrl.strip_dirty = true;

@@ -5,17 +5,22 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetForegroundWindow, HWND_TOP, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, SW_FORCEMINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
+use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, IApplicationActivationManager, IShellItem, IShellItemArray,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem, SHEmptyRecycleBinW,
 };
-use windows::core::{BOOL, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, EnumChildWindows, GetForegroundWindow, GetSystemMetrics,
+    HWND_TOP, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
+    SW_FORCEMINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetWindowPos, ShowWindow, ShowWindowAsync, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use super::identity::raise_plan;
-use super::win::{is_exe, process_exe, window_class, window_pid};
-use super::{App, Launch, Running};
+use super::win::{Com, is_exe, process_exe, window_class, window_pid};
+use super::{App, AppKey, Launch, Running};
 use crate::spotlight::win_ops;
 
 pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
@@ -108,21 +113,40 @@ pub fn quit(running: &Running) {
     });
 }
 
-/// Ends the processes of the app's windows at once, without asking them to close.
-pub fn force_quit(running: &Running) {
-    let windows: Vec<isize> = running.windows.iter().map(|w| w.hwnd).collect();
+/// Ends the processes of the app's windows at once, without asking them to close. A process that
+/// has windows of another app as well stays, as all web apps of a browser are in one.
+pub fn force_quit(app: &AppKey, all: &[Running]) {
+    let (own, others): (Vec<_>, Vec<_>) = all.iter().partition(|running| running.app.key == *app);
+    let windows = |of: Vec<&Running>| -> Vec<isize> {
+        let windows = of.into_iter().flat_map(|running| &running.windows);
+        windows.map(|w| w.hwnd).collect()
+    };
+    let (own, others) = (windows(own), windows(others));
     spawn("dock-force-quit", move || {
-        let mut pids: Vec<u32> = Vec::new();
-        for hwnd in windows {
-            let pid = owner_pid(hwnd);
-            if pid != 0 && !pids.contains(&pid) {
-                pids.push(pid);
-            }
-        }
-        for pid in pids {
+        let with_pid = |hwnd| (hwnd, owner_pid(hwnd));
+        let own: Vec<_> = own.into_iter().map(with_pid).collect();
+        let others: Vec<_> = others.into_iter().map(owner_pid).collect();
+        let (ends, closes) = ending(&own, &others);
+        for pid in ends {
             let _ = win_ops::terminate_process(pid);
         }
+        for hwnd in closes {
+            let _ = win_ops::close_window(hwnd);
+        }
     });
+}
+
+/// Which processes end, and which windows are only asked to close.
+fn ending(own: &[(isize, u32)], others: &[u32]) -> (Vec<u32>, Vec<isize>) {
+    let (mut ends, mut closes) = (Vec::new(), Vec::new());
+    for &(hwnd, pid) in own {
+        if pid == 0 || others.contains(&pid) {
+            closes.push(hwnd);
+        } else if !ends.contains(&pid) {
+            ends.push(pid);
+        }
+    }
+    (ends, closes)
 }
 
 /// Shows the app's program in File Explorer.
@@ -153,18 +177,47 @@ pub fn open_bin() {
 /// Empties the Recycle Bin once the user agrees, which Windows asks for itself.
 pub fn empty_bin() {
     spawn("dock-empty-bin", || {
-        let _ = unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), 0) };
+        in_front(|owner| {
+            let _ = unsafe { SHEmptyRecycleBinW(Some(owner), PCWSTR::null(), 0) };
+        });
     });
 }
 
-/// Moves files and folders to the Recycle Bin.
+/// Moves files and folders to the Recycle Bin. Windows says what goes wrong, and asks before it
+/// deletes what can't go there.
 pub fn bin_files(paths: &[PathBuf]) {
     let paths = paths.to_vec();
     spawn("dock-bin-files", move || {
-        for path in paths {
-            let _ = win_ops::trash_file(&path);
-        }
+        in_front(|owner| {
+            let _ = win_ops::recycle(&paths, owner, Default::default());
+        });
     });
+}
+
+/// What Windows asks stays in front of all windows when it belongs to the one that `work` gets.
+/// Nobody would find it behind them, as it has no button in the Dock.
+fn in_front(work: impl FnOnce(HWND)) {
+    let _com = Com::init();
+    unsafe {
+        let (x, y) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let owner = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("Static"),
+            w!("Dock"),
+            WS_POPUP,
+            x / 2,
+            y / 2,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_default();
+        work(owner);
+        let _ = DestroyWindow(owner);
+    }
 }
 
 /// Opens files with the app, as when they are dropped on its icon.
@@ -175,13 +228,30 @@ pub fn open_with(app: &App, paths: &[PathBuf]) {
     let app = app.clone();
     let paths = paths.to_vec();
     spawn("dock-open-with", move || {
-        if let Some(program) = direct_exe(&app)
-            && Command::new(&program).args(&paths).spawn().is_ok()
-        {
-            return;
+        if let Some(program) = direct_exe(&app) {
+            let _ = Command::new(&program).args(&paths).spawn();
+        } else if let Launch::Id(id) = &app.launch {
+            let _com = Com::init();
+            if let Err(error) = open_in_package(id, &paths) {
+                eprintln!("{} doesn't open that: {error}", app.name);
+            }
         }
-        open_now(&app);
     });
+}
+
+/// Apps from the Store get files from Windows, which knows what they can open.
+fn open_in_package(id: &str, paths: &[PathBuf]) -> windows::core::Result<()> {
+    unsafe {
+        let manager: IApplicationActivationManager =
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+        for path in paths {
+            let path = HSTRING::from(path.as_path());
+            let item: IShellItem = SHCreateItemFromParsingName(&path, None)?;
+            let items: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item)?;
+            manager.ActivateForFile(&HSTRING::from(id), &items, PCWSTR::null())?;
+        }
+    }
+    Ok(())
 }
 
 fn open_now(app: &App) {
@@ -253,7 +323,7 @@ fn activate(hwnd: isize) {
 }
 
 /// The process to end for a window. For a packaged app shown in an ApplicationFrameHost frame that
-/// is the app inside, never the shared frame host.
+/// is the app inside, or none, but never the shared frame host.
 fn owner_pid(hwnd: isize) -> u32 {
     let window = HWND(hwnd as *mut _);
     let pid = window_pid(window);
@@ -302,16 +372,14 @@ fn owner_pid(hwnd: isize) -> u32 {
     }
     if inner.core != 0 {
         inner.core
-    } else if inner.other != 0 {
-        inner.other
     } else {
-        pid
+        inner.other
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::direct_exe;
+    use super::{direct_exe, ending};
     use crate::dock::apps::{App, AppKey, Launch};
     use std::path::PathBuf;
 
@@ -353,6 +421,13 @@ mod tests {
             direct_exe(&exe),
             Some(PathBuf::from(r"C:\Apps\Tool\tool.exe"))
         );
+    }
+
+    #[test]
+    fn a_process_that_another_app_needs_does_not_end() {
+        // The third window has no process that is known.
+        let own = [(1, 10), (2, 20), (3, 0), (4, 10)];
+        assert_eq!(ending(&own, &[20, 0]), (vec![10], vec![2, 3]));
     }
 
     #[test]

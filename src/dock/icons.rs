@@ -5,6 +5,7 @@ use icon_looks::{Icon, Look};
 use resvg::{tiny_skia::Transform, usvg};
 use std::sync::{
     Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
     mpsc::{Sender, channel},
 };
 use tiny_skia::{Pixmap, PremultipliedColorU8};
@@ -53,6 +54,14 @@ pub struct Drawn {
 pub struct Loader {
     asks: Sender<(Subject, Style)>,
     done: Arc<Mutex<Vec<Drawn>>>,
+    /// Nobody waits for icons any more.
+    ends: Arc<AtomicBool>,
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        self.ends.store(true, Ordering::Release);
+    }
 }
 
 impl Loader {
@@ -61,10 +70,26 @@ impl Loader {
         let (asks, asked) = channel::<(Subject, Style)>();
         let done = Arc::new(Mutex::new(Vec::new()));
         let results = done.clone();
+        let ends = Arc::new(AtomicBool::new(false));
+        let ended = ends.clone();
         std::thread::spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            for (subject, style) in asked {
+            let mut waits: Vec<(Subject, Style)> = Vec::new();
+            loop {
+                if waits.is_empty() {
+                    let Ok(first) = asked.recv() else { return };
+                    waits.push(first);
+                }
+                // Only the last look that was asked for counts.
+                for next in asked.try_iter() {
+                    waits.retain(|own| own.0 != next.0);
+                    waits.push(next);
+                }
+                let (subject, style) = waits.remove(0);
                 let (small, large) = draw(&subject, style);
+                if ended.load(Ordering::Acquire) {
+                    return;
+                }
                 results.lock().unwrap().push(Drawn {
                     subject,
                     style,
@@ -74,7 +99,7 @@ impl Loader {
                 tell();
             }
         });
-        Self { asks, done }
+        Self { asks, done, ends }
     }
 
     pub fn ask(&self, subject: Subject, style: Style) {

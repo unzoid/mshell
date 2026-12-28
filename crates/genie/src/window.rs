@@ -5,7 +5,6 @@ use windows::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     UI::WindowsAndMessaging::*,
 };
-use windows::core::BOOL;
 
 pub fn animations() -> bool {
     let mut enabled = 0i32;
@@ -21,20 +20,10 @@ pub fn animations() -> bool {
     }
 }
 
-/// Lets Windows animate every window again, for a process that ended while it had some
-/// [prepared](crate::Genie::prepare).
-pub fn animate_all() {
-    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
-        if unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 } {
-            let _ = Source::get(hwnd).disable(false);
-        }
-        true.into()
-    }
-    if !crate::game_running() {
-        unsafe {
-            let _ = EnumWindows(Some(each), LPARAM(0));
-        }
-    }
+/// Lets Windows animate a window again that was [prepared](crate::Genie::prepare) by a process
+/// that has ended since.
+pub fn animate(hwnd: HWND) {
+    let _ = Source::get(hwnd).disable(false);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

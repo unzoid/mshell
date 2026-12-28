@@ -21,10 +21,13 @@ use windows::{
 
 /// What happens to files that somebody drags.
 pub enum Told {
-    Over(i32),
+    Over(Place),
     Left,
-    Dropped(i32, Vec<PathBuf>),
+    Dropped(Place, Vec<PathBuf>),
 }
+
+/// On the screen, in pixels.
+pub type Place = (i32, i32);
 
 /// Gives whether files can be dropped there.
 type Hears = fn(Told) -> bool;
@@ -68,8 +71,8 @@ struct Target {
 
 impl Target {
     /// Files are never moved by who drags them, which would delete them after that.
-    fn effect(&self, x: i32, allowed: DROPEFFECT) -> DROPEFFECT {
-        if !self.files.get() || !(self.hears)(Told::Over(x)) {
+    fn effect(&self, at: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
+        if !self.files.get() || !(self.hears)(Told::Over((at.x, at.y))) {
             return DROPEFFECT_NONE;
         }
         let mut all = [DROPEFFECT_COPY, DROPEFFECT_LINK].into_iter();
@@ -113,7 +116,7 @@ impl IDropTarget_Impl for Target_Impl {
         let data = data.ok()?;
         self.files.set(!paths(data).is_empty());
         unsafe {
-            *effects = self.effect(at.x, *effects);
+            *effects = self.effect(at, *effects);
             if let Some(helper) = &self.helper {
                 let _ = helper.DragEnter(self.hwnd, data, &point(at), *effects);
             }
@@ -123,7 +126,7 @@ impl IDropTarget_Impl for Target_Impl {
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, at: &POINTL, effects: *mut DROPEFFECT) -> Result<()> {
         unsafe {
-            *effects = self.effect(at.x, *effects);
+            *effects = self.effect(at, *effects);
             if let Some(helper) = &self.helper {
                 let _ = helper.DragOver(&point(at), *effects);
             }
@@ -148,14 +151,14 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> Result<()> {
         let data = data.ok()?;
         unsafe {
-            *effects = self.effect(at.x, *effects);
+            *effects = self.effect(at, *effects);
             if let Some(helper) = &self.helper {
                 let _ = helper.Drop(data, &point(at), *effects);
             }
             (self.hears)(if *effects == DROPEFFECT_NONE {
                 Told::Left
             } else {
-                Told::Dropped(at.x, paths(data))
+                Told::Dropped((at.x, at.y), paths(data))
             });
         }
         Ok(())
@@ -178,15 +181,15 @@ mod tests {
         core::HSTRING,
     };
 
-    static DROPPED: Mutex<Vec<(i32, Vec<PathBuf>)>> = Mutex::new(Vec::new());
+    static DROPPED: Mutex<Vec<(Place, Vec<PathBuf>)>> = Mutex::new(Vec::new());
 
     /// Only takes files on the right.
     fn hears(told: Told) -> bool {
         match told {
-            Told::Over(x) => x > 100,
+            Told::Over((x, _)) => x > 100,
             Told::Left => false,
-            Told::Dropped(x, files) => {
-                DROPPED.lock().unwrap().push((x, files));
+            Told::Dropped(at, files) => {
+                DROPPED.lock().unwrap().push((at, files));
                 true
             }
         }
@@ -223,6 +226,6 @@ mod tests {
             effect = all;
             mat.Drop(&data, keys, at(150), &mut effect).unwrap();
         }
-        assert_eq!(*DROPPED.lock().unwrap(), [(150, vec![file])]);
+        assert_eq!(*DROPPED.lock().unwrap(), [((150, 0), vec![file])]);
     }
 }

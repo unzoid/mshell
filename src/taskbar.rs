@@ -1,6 +1,6 @@
 //! The taskbar of Windows goes out of the way while the Dock takes its place.
 use crate::{dock::process_exe, guard::Guard};
-use std::path::PathBuf;
+use std::io;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT},
@@ -71,30 +71,49 @@ fn hide_itself(on: bool) {
 
 /// How the taskbar was before is kept in a file, so a crash of everything at once doesn't lose it.
 mod note {
-    use super::PathBuf;
+    use std::{io, path::PathBuf};
 
-    fn file() -> Option<PathBuf> {
-        let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Glass Shell");
-        Some(folder.join("taskbar.txt"))
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Note {
+        /// The taskbar was always there before.
+        pub stayed: bool,
+        /// The process that hid it last.
+        pub owner: u32,
     }
 
-    pub fn read() -> Option<bool> {
-        match std::fs::read_to_string(file()?).ok()?.trim() {
-            "stayed" => Some(true),
-            "hid" => Some(false),
-            _ => None,
-        }
+    fn file() -> io::Result<PathBuf> {
+        let folder = std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?;
+        Ok(PathBuf::from(folder)
+            .join("Glass Shell")
+            .join("taskbar.txt"))
     }
 
-    pub fn write(stayed: bool) {
-        if let Some(file) = file() {
-            let _ = file.parent().map(std::fs::create_dir_all);
-            let _ = std::fs::write(file, if stayed { "stayed" } else { "hid" });
+    pub fn read() -> Option<Note> {
+        let text = std::fs::read_to_string(file().ok()?).ok()?;
+        let mut words = text.split_whitespace();
+        let stayed = match words.next()? {
+            "stayed" => true,
+            "hid" => false,
+            _ => return None,
+        };
+        let owner = words.next().and_then(|own| own.parse().ok()).unwrap_or(0);
+        Some(Note { stayed, owner })
+    }
+
+    pub fn write(stayed: bool) -> io::Result<()> {
+        let file = file()?;
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
         }
+        let owner = std::process::id();
+        let new = file.with_extension(format!("{owner}.txt"));
+        let word = if stayed { "stayed" } else { "hid" };
+        std::fs::write(&new, format!("{word} {owner}"))?;
+        std::fs::rename(new, file)
     }
 
     pub fn forget() {
-        if let Some(file) = file() {
+        if let Ok(file) = file() {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -122,9 +141,9 @@ pub fn top() -> Option<i32> {
 }
 
 /// Undoes what a process did that ended without doing so itself.
-pub fn bring_back() {
-    if let Some(stayed) = note::read() {
-        show(stayed);
+pub fn bring_back(process: u32) {
+    if let Some(own) = note::read().filter(|own| own.owner == process) {
+        show(own.stayed);
     }
 }
 
@@ -135,26 +154,30 @@ pub struct Hidden {
 }
 
 impl Hidden {
-    /// Nothing is hidden before somebody waits to bring it back.
-    pub fn new(_: &Guard) -> Self {
+    /// Nothing is hidden before somebody waits to bring it back, and knows how it was.
+    pub fn new(_: &Guard) -> io::Result<Self> {
         // What was noted is from before somebody hid it, which never was undone.
-        let stayed = note::read().unwrap_or_else(|| !is_hiding_itself());
-        note::write(stayed);
+        let stayed = note::read().map_or_else(|| !is_hiding_itself(), |own| own.stayed);
+        note::write(stayed)?;
         let own = Self { stayed };
         own.keep();
-        own
+        Ok(own)
     }
 
-    /// Explorer shows it again now and then, and makes a new one when it is started again.
+    /// Explorer shows it again now and then, and makes a new one when it is started again. So does
+    /// another one of us that ends.
     pub fn keep(&self) {
-        for own in all() {
+        let mut seen = all();
+        seen.retain(|own| unsafe { IsWindowVisible(*own).as_bool() });
+        if seen.is_empty() || note::write(self.stayed).is_err() {
+            return;
+        }
+        if self.stayed && !is_hiding_itself() {
+            hide_itself(true);
+        }
+        for own in seen {
             unsafe {
-                if IsWindowVisible(own).as_bool() {
-                    if self.stayed && !is_hiding_itself() {
-                        hide_itself(true);
-                    }
-                    let _ = ShowWindowAsync(own, SW_HIDE);
-                }
+                let _ = ShowWindowAsync(own, SW_HIDE);
             }
         }
     }
@@ -162,6 +185,9 @@ impl Hidden {
 
 impl Drop for Hidden {
     fn drop(&mut self) {
-        show(self.stayed);
+        // Another one of us may have hidden it after this one did.
+        if note::read().is_none_or(|own| own.owner == std::process::id()) {
+            show(self.stayed);
+        }
     }
 }

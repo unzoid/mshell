@@ -1,6 +1,6 @@
 use crate::{
     appbar::{self, Edge, Reservation},
-    backdrop::{BackdropEngine, CaptureRect},
+    backdrop::{BackdropEngine, CaptureRect, Reader},
     composition::{Display, Layer},
     controls::{Shape, Status, Widget},
     dock, live,
@@ -684,7 +684,7 @@ impl Shell {
                         w: anchor.width as u32,
                         h: anchor.height as u32,
                     };
-                    let _ = engine.capture_now(rect, poll);
+                    let _ = engine.capture_now(Reader::Bar, rect, poll);
                 }
             }
         }
@@ -700,6 +700,7 @@ impl Shell {
             self.sync(&old, false)?;
         }
         self.spotlight_last_dismiss = None;
+        dock::dismiss();
         let anchor = self.spotlight_anchor();
         self.prepare_spotlight_backdrop(anchor, true);
         if let Some(spotlight) = &self.spotlight {
@@ -825,7 +826,7 @@ impl Shell {
             backdrop: Some(engine),
         } = &self.host
         {
-            engine.set_active(active);
+            engine.set_active(Reader::Bar, active);
         }
     }
 
@@ -1254,7 +1255,7 @@ impl Shell {
                             w: w as u32,
                             h: h as u32,
                         };
-                        let _ = engine.capture_now(rect, change.is_none());
+                        let _ = engine.capture_now(Reader::Bar, rect, change.is_none());
                     }
                 }
             }

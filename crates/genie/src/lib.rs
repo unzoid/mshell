@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub use warp::{Edge, Effect};
-pub use window::animate_all;
+pub use window::animate;
 use windows::{
     System::{DispatcherQueue, DispatcherQueueController},
     Win32::{

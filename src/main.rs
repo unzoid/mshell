@@ -19,8 +19,6 @@ mod switches;
 mod system;
 mod taskbar;
 
-use anyhow::Context as _;
-
 fn main() -> anyhow::Result<()> {
     let mut mode = "";
     let mut macbook = true;
@@ -40,11 +38,7 @@ fn main() -> anyhow::Result<()> {
             "--compact" => macbook = false,
             "--reserve" => reserve = true,
             "--no-dock" => with_dock = false,
-            "--guard" => {
-                let process = args.next().and_then(|own| own.parse().ok());
-                guard::wait(process.context("--guard needs a process")?);
-                return Ok(());
-            }
+            "--guard" => return Ok(guard::wait()?),
             "--spotlight" => open_spotlight = true,
             "--render" | "--demo" | "--verify" if mode.is_empty() => {
                 mode = match arg.as_str() {

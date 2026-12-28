@@ -1,7 +1,15 @@
 //! Runs the whole app on a desktop that nobody sees, and does to its Dock what a hand would do.
 use super::*;
 use crate::desktop;
-use std::{path::Path, process::Command, sync::Mutex, thread};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, WAIT_OBJECT_0},
@@ -20,6 +28,8 @@ windows::core::link!("user32.dll" "system" fn CloseDesktop(desktop: isize) -> i3
 pub const PROBE: u32 = WM_APP + 90;
 /// Where the pointer is, which belongs to the desktop that somebody sees.
 pub static POINTER: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+static HOLDS_IT: AtomicBool = AtomicBool::new(false);
 
 type Act<'a> = Box<dyn FnOnce(&mut Dock) + 'a>;
 
@@ -67,8 +77,14 @@ fn wait(what: &str, mut own: impl FnMut(&mut Dock) -> bool) {
 
 fn mouse(msg: u32, to: (i32, i32)) {
     *POINTER.lock().unwrap() = Some(to);
+    match msg {
+        WM_LBUTTONDOWN => HOLDS_IT.store(true, Ordering::SeqCst),
+        WM_LBUTTONUP => HOLDS_IT.store(false, Ordering::SeqCst),
+        _ => {}
+    }
+    let buttons = WPARAM(usize::from(HOLDS_IT.load(Ordering::SeqCst)));
     unsafe {
-        SendMessageW(input().unwrap(), msg, None, None);
+        SendMessageW(input().unwrap(), msg, Some(buttons), None);
     }
 }
 
@@ -161,6 +177,36 @@ fn drive() {
         dock.shelf.0.is_empty() && dock.air.borrow().flights.is_empty()
     });
 
+    // It is still minimised after all, so it stays in the Dock.
+    unsafe {
+        let _ = ShowWindowAsync(HWND(one as *mut _), SW_MINIMIZE);
+    }
+    wait("it has landed again", |dock| {
+        dock.shelf.0 == [one] && dock.air.borrow().flights.is_empty()
+    });
+    with(|dock| {
+        dock.set_minimised(one, false);
+        dock.shelf.remove(one);
+        dock.refresh();
+        assert!(dock.shelf.0.is_empty());
+        post(dock.input.0 as isize, LANDED, one as usize, 0);
+    });
+    wait("it is on the shelf again", |dock| dock.shelf.0 == [one]);
+    thread::sleep(Duration::from_millis(600));
+    click(place(&tile));
+    wait("the shelf is empty again", |dock| {
+        dock.shelf.0.is_empty() && dock.air.borrow().flights.is_empty()
+    });
+
+    // It wants to be looked at. Windows only tells this where Explorer runs, so the test does.
+    with(|dock| dock.snapshot.active = None);
+    unsafe {
+        let watcher = FindWindowW(w!("GlassDockAppsWatcher"), None).unwrap();
+        let (shell, flash) = (RegisterWindowMessageW(w!("SHELLHOOK")), WPARAM(0x8006));
+        PostMessageW(Some(watcher), shell, flash, LPARAM(two)).unwrap();
+    }
+    wait("its icon hops", |dock| dock.calls.contains_key(&key));
+
     // Its app only brings back what is minimised when nothing else is there.
     for own in [one, two] {
         unsafe {
@@ -212,12 +258,21 @@ fn drive() {
     });
     wait("nothing is hidden", |dock| dock.tucked.is_empty());
 
-    // Another click outside only closes it.
-    mouse(WM_RBUTTONDOWN, place(&Key::Trash));
-    mouse(WM_RBUTTONUP, place(&Key::Trash));
-    in_menu("Empty Trash");
-    click((10, 300));
-    assert!(!with(|dock| dock.menu_is_open()));
+    // Any button only closes it outside, and nothing can be dropped there.
+    let trash = place(&Key::Trash);
+    let takes = |at| with(|dock| dock.dragged(drops::Told::Over(at)));
+    for button in [WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN] {
+        mouse(WM_RBUTTONDOWN, trash);
+        mouse(WM_RBUTTONUP, trash);
+        in_menu("Empty Trash");
+        assert!(!takes(trash));
+        mouse(button, (trash.0, 300));
+        mouse(WM_LBUTTONUP, (trash.0, 300));
+        assert!(!with(|dock| dock.menu_is_open()));
+    }
+    assert!(takes(trash));
+    assert!(!takes((trash.0, 300)));
+    with(|dock| dock.dragged(drops::Told::Left));
 
     // Icons can be sorted and taken out.
     let order = || with(|dock| dock.items.iter().map(Item::key).collect::<Vec<_>>());
@@ -227,6 +282,10 @@ fn drive() {
     mouse(WM_LBUTTONDOWN, from);
     mouse(WM_MOUSEMOVE, (from.0 + 20, from.1));
     mouse(WM_MOUSEMOVE, (to.0 + 20, to.1));
+    let grabs = || with(|dock| dock.air.borrow().grabs);
+    assert!(grabs(), "it is let go where the Dock hears of it");
+    mouse(WM_RBUTTONDOWN, (to.0 + 20, to.1));
+    assert!(!with(|dock| dock.menu_is_open()), "one hand does one thing");
     thread::sleep(Duration::from_millis(500));
     mouse(WM_LBUTTONUP, (to.0 + 20, to.1));
     let after = order();
@@ -234,6 +293,7 @@ fn drive() {
     let own = sorted.remove(1);
     sorted.insert(3, own);
     assert_eq!(after, sorted);
+    assert!(!grabs());
     thread::sleep(Duration::from_millis(400));
     let from = place(&after[1]);
     mouse(WM_LBUTTONDOWN, from);
@@ -242,6 +302,17 @@ fn drive() {
     mouse(WM_LBUTTONUP, (from.0, from.1 - 400));
     until("it is taken out", || (pins() == 3).then_some(()));
     assert!(!order().contains(&after[1]));
+    thread::sleep(Duration::from_millis(600));
+
+    // The button was let go where nobody told the Dock.
+    let last = place(&order()[1]);
+    mouse(WM_LBUTTONDOWN, last);
+    mouse(WM_MOUSEMOVE, (last.0, last.1 - 400));
+    assert!(grabs());
+    HOLDS_IT.store(false, Ordering::SeqCst);
+    mouse(WM_MOUSEMOVE, (last.0, last.1 - 390));
+    assert!(!grabs());
+    assert_eq!(pins(), 3);
     thread::sleep(Duration::from_millis(600));
 
     // The line makes it all larger.

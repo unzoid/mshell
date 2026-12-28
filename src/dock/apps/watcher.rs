@@ -22,8 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GetAncestor, GetMessageW, KillTimer, MSG, PostMessageW,
-    RegisterClassW, RegisterShellHookWindow, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER, WNDCLASSW, WS_POPUP,
+    RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SetTimer, TranslateMessage,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER, WNDCLASSW,
+    WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -44,7 +45,6 @@ const WM_APP_ASK: u32 = WM_APP + 1;
 const WM_APP_STOP: u32 = WM_APP + 2;
 const WM_APP_EVENT: u32 = WM_APP + 3;
 const WM_BIN_CHANGED: u32 = WM_APP + 4;
-const HSHELL_REDRAW: u32 = 0x0006;
 const HSHELL_FLASH: u32 = 0x8006;
 
 // The hook callback and the window procedure get no context pointer, so the thread's own hidden
@@ -58,6 +58,8 @@ static BIN_DIRTY: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// The UI window, and the message that tells it of a window that asks for attention.
     static CALLS: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
+    /// The message that tells what happens to the buttons of a taskbar.
+    static SHELL: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Keeps a Snapshot up to date on a thread of its own.
@@ -155,6 +157,7 @@ fn run_thread(
     BIN_DIRTY.store(false, Ordering::SeqCst);
     HOOK_WAKE.store(0, Ordering::SeqCst);
     CALLS.set((ui, calls));
+    SHELL.set(unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) });
 
     let Some(window) = create_hidden() else {
         let _ = ready.send(0);
@@ -291,18 +294,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_STOP => STOPPED.store(true, Ordering::SeqCst),
         WM_APP_EVENT | WM_TIMER => {}
         WM_BIN_CHANGED => BIN_DIRTY.store(true, Ordering::SeqCst),
-        HSHELL_FLASH => raise_attention(wparam),
-        HSHELL_REDRAW if lparam.0 != 0 => raise_attention(wparam),
+        _ if msg == SHELL.get() => {
+            if wparam.0 as u32 == HSHELL_FLASH {
+                raise_attention(lparam.0);
+            }
+        }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
 }
 
-fn raise_attention(window: WPARAM) {
+fn raise_attention(window: isize) {
     let (ui, calls) = CALLS.get();
-    if window.0 != 0 && ui != 0 {
+    if window != 0 && ui != 0 {
         unsafe {
-            let _ = PostMessageW(Some(HWND(ui as *mut _)), calls, window, LPARAM(0));
+            let (ui, window) = (HWND(ui as *mut _), WPARAM(window as usize));
+            let _ = PostMessageW(Some(ui), calls, window, LPARAM(0));
         }
     }
 }

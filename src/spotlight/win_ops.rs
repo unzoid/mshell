@@ -18,7 +18,7 @@ use std::{
     io::Read,
     mem::size_of,
     net::UdpSocket,
-    os::windows::process::CommandExt,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -62,7 +62,7 @@ use windows::{
                 VK_VOLUME_MUTE, VK_VOLUME_UP,
             },
             Shell::{
-                BHID_EnumItems, DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+                BHID_EnumItems, DROPFILES, FILEOPERATION_FLAGS, FO_DELETE, FOF_ALLOWUNDO,
                 FOF_NOERRORUI, FOF_SILENT, FOLDERID_AppsFolder, IEnumShellItems, IShellItem,
                 KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SHEmptyRecycleBinW, SHELLEXECUTEINFOW,
                 SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW,
@@ -1378,19 +1378,30 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Move a file or folder safely to the Windows Recycle Bin (`SHFileOperationW` `FO_DELETE` + `FOF_ALLOWUNDO`).
+/// Move a file or folder to the Windows Recycle Bin.
 pub fn trash_file(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("File no longer exists".to_string());
     }
-    let full = path.to_string_lossy();
-    let mut wide: Vec<u16> = full.encode_utf16().chain([0u16, 0u16]).collect();
+    recycle(&[path.to_path_buf()], HWND::default(), FOF_SILENT | FOF_NOERRORUI)
+}
+
+/// Move files and folders to the Windows Recycle Bin (`SHFileOperationW` `FO_DELETE` + `FOF_ALLOWUNDO`).
+/// Some places have none, and then Windows asks before it deletes for good. `FOF_NOCONFIRMATION`
+/// would take that question away, also with `FOF_WANTNUKEWARNING`.
+pub fn recycle(paths: &[PathBuf], owner: HWND, how: FILEOPERATION_FLAGS) -> Result<(), String> {
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        wide.extend(path.as_os_str().encode_wide().chain([0]));
+    }
+    wide.push(0);
+    let how = how | FOF_ALLOWUNDO;
     let mut op = SHFILEOPSTRUCTW {
-        hwnd: HWND::default(),
+        hwnd: owner,
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_mut_ptr()),
         pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fFlags: how.0 as u16,
         fAnyOperationsAborted: BOOL(0),
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: PCWSTR::null(),

@@ -23,7 +23,7 @@ mod live;
 
 use crate::{
     appbar::{self, Edge, Reservation},
-    backdrop::{BackdropEngine, CaptureRect},
+    backdrop::{BackdropEngine, CaptureRect, Reader},
     guard::Guard,
     overlay::{self, FrameSource, Overlay},
     spotlight::win_ops,
@@ -58,7 +58,7 @@ use view::{Art, DockView, Face, Key, Kind};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, SystemServices::MK_LBUTTON},
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Controls::WM_MOUSELEAVE,
@@ -86,6 +86,7 @@ const FLY: u32 = WM_APP + 5;
 const LANDED: u32 = WM_APP + 6;
 const TOLD: u32 = WM_APP + 7;
 const PLACES: u32 = WM_APP + 8;
+const DISMISS: u32 = WM_APP + 9;
 
 const TICK: usize = 1;
 const HOLDS: usize = 2;
@@ -141,6 +142,8 @@ thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
     static INPUT: Cell<isize> = const { Cell::new(0) };
     static NEWS: RefCell<Vec<Told>> = const { RefCell::new(Vec::new()) };
+    /// Messages that came while the Dock was busy with another one.
+    static LATER: RefCell<Vec<(u32, usize, isize)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn post(hwnd: isize, msg: u32, w: usize, l: isize) {
@@ -173,6 +176,13 @@ pub(crate) fn open(overlays: Overlays, config: Config) -> Result<()> {
 pub(crate) fn close() {
     let own = DOCK.with(|cell| cell.borrow_mut().take());
     drop(own);
+}
+
+/// Something else of ours opens, and a menu of the Dock closes.
+pub(crate) fn dismiss() {
+    if INPUT.get() != 0 {
+        post(INPUT.get(), DISMISS, 0, 0);
+    }
 }
 
 /// Tells the Dock that there is a new picture of the desktop.
@@ -230,10 +240,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         | WM_MOUSEFIRST..=WM_MOUSELAST => {
             let done = DOCK.with(|cell| {
                 let mut own = cell.try_borrow_mut().ok()?;
-                own.as_mut()?.event(msg, w, l)
+                Some(own.as_mut().and_then(|own| own.event(msg, w, l)))
             });
-            if let Some(done) = done {
-                return done;
+            match done {
+                Some(done) => {
+                    for (msg, w, l) in LATER.take() {
+                        post(hwnd.0 as isize, msg, w, l);
+                    }
+                    if let Some(done) = done {
+                        return done;
+                    }
+                }
+                None if msg >= WM_APP => {
+                    LATER.with(|own| own.borrow_mut().push((msg, w.0, l.0)));
+                }
+                None => {}
             }
         }
         _ => {}
@@ -445,7 +466,11 @@ impl Dock {
             WINDOW => self.window_did(w.0 as isize, l.0 as u32),
             FLY => self.fly(w.0 as isize),
             LANDED => {
-                self.air.borrow_mut().flights.remove(&(w.0 as isize));
+                let hwnd = w.0 as isize;
+                self.air.borrow_mut().flights.remove(&hwnd);
+                // Windows doesn't always do what it was asked to.
+                let down = unsafe { IsIconic(HWND(hwnd as *mut _)) }.as_bool();
+                self.set_minimised(hwnd, down);
                 self.watcher.ask();
                 self.refresh();
             }
@@ -460,7 +485,7 @@ impl Dock {
             }
             PLACES => self.settle(),
             WM_TIMER => self.timer(w.0),
-            WM_HOTKEY => self.dismiss(),
+            WM_HOTKEY | DISMISS => self.dismiss(),
             WM_SETCURSOR => {
                 let sizes = matches!(self.hand, Hand::Sizes { .. })
                     || matches!(self.hand, Hand::Free) && self.under() == Some(Key::Line);
@@ -468,19 +493,19 @@ impl Dock {
                 unsafe { SetCursor(LoadCursorW(None, cursor).ok()) };
                 return Some(LRESULT(1));
             }
-            WM_MOUSEMOVE => self.moves(),
+            WM_MOUSEMOVE => self.moves(w.0),
             WM_MOUSELEAVE => self.left(),
             WM_LBUTTONDOWN => self.down(),
             WM_LBUTTONUP => self.up(),
-            WM_MBUTTONUP => {
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN if self.menu_is_open() => self.down(),
+            WM_MBUTTONDOWN if matches!(self.hand, Hand::Free) => {
                 if let Some(Key::App(key)) = self.under()
                     && let Some(item) = self.item(&key)
                 {
                     apps::open_new_window(&item.app);
                 }
             }
-            WM_RBUTTONDOWN if self.menu_is_open() => self.down(),
-            WM_RBUTTONDOWN => {
+            WM_RBUTTONDOWN if matches!(self.hand, Hand::Free) => {
                 if let Some(key) = self.under() {
                     self.open_menu(key);
                 }
@@ -562,16 +587,20 @@ impl Dock {
     /// Windows no longer animates what the genie does.
     fn prepare(&mut self, alive: &HashSet<isize>) {
         let air = self.air.borrow();
-        let Some(genie) = &air.genie else { return };
+        let (Some(genie), Some(guard)) = (&air.genie, &mut self.guard) else {
+            return;
+        };
         self.prepared.retain(|own| {
             let stays = alive.contains(own);
             if !stays {
                 genie.forget(HWND(*own as *mut _));
+                guard.forget(*own);
             }
             stays
         });
         for own in alive {
-            if self.prepared.insert(*own) {
+            if !self.prepared.contains(own) && guard.remember(*own).is_ok() {
+                self.prepared.insert(*own);
                 let _ = genie.prepare(HWND(*own as *mut _));
             }
         }
@@ -594,7 +623,7 @@ impl Dock {
         let cells = self.items.len() + self.shelf.0.len() + 1;
         let room = f64::from(self.screen.width()) / self.screen.scale - 24.;
         let metrics = self.settings.metrics().fit(cells as f64, 1., room);
-        let resized = metrics != self.metrics;
+        let resized = metrics != self.metrics || !self.shown;
         self.metrics = metrics;
         let faces = self.faces();
         if !self.shown {
@@ -771,7 +800,12 @@ impl Dock {
     /// Goes to its place on the screen, which may have changed.
     fn settle(&mut self) {
         let taskbar = self.taskbar.is_none().then(taskbar::top).flatten();
-        self.screen = Screen::main(taskbar);
+        let screen = Screen::main(taskbar);
+        if screen != self.screen {
+            self.dismiss();
+            self.let_go();
+            self.screen = screen;
+        }
         let place = self.screen.bottom(HIGH);
         {
             let mut air = self.air.borrow_mut();
@@ -809,7 +843,11 @@ impl Dock {
         if !self.settings.replaces {
             self.taskbar = None;
         } else if self.taskbar.is_none() {
-            self.taskbar = self.guard.as_ref().map(taskbar::Hidden::new);
+            let hidden = self.guard.as_ref().map(taskbar::Hidden::new);
+            self.taskbar = hidden.and_then(|own| {
+                own.inspect_err(|error| eprintln!("The taskbar stays: {error}"))
+                    .ok()
+            });
         }
     }
 
@@ -981,7 +1019,7 @@ impl Dock {
     /// Lets a window out of the Dock.
     fn restore(&mut self, hwnd: isize) {
         let to = self.air.borrow().places.get(&hwnd).copied();
-        let ready = self.air.borrow().genie.is_some();
+        let ready = self.air.borrow().genie.is_some() && !genie::game_running();
         let Some(to) = to.filter(|_| ready) else {
             return apps::show(hwnd);
         };
@@ -1047,12 +1085,22 @@ impl Dock {
         });
     }
 
-    fn moves(&mut self) {
+    fn moves(&mut self, mut buttons: usize) {
         // A fast mouse tells more often than anything can be drawn.
         let mut next = MSG::default();
         unsafe {
             let (first, how) = (WM_MOUSEMOVE, PM_REMOVE);
-            while PeekMessageW(&mut next, Some(self.input), first, first, how).as_bool() {}
+            while PeekMessageW(&mut next, Some(self.input), first, first, how).as_bool() {
+                buttons = next.wParam.0;
+            }
+        }
+        let holds = matches!(
+            self.hand,
+            Hand::Presses { .. } | Hand::Carries { .. } | Hand::Sizes { .. }
+        );
+        if holds && buttons & MK_LBUTTON.0 as usize == 0 {
+            // It was let go where nobody told the Dock.
+            self.let_go();
         }
         let (x, y) = self.pointer();
         let far = (4. * self.screen.scale) as i32;
@@ -1123,6 +1171,7 @@ impl Dock {
         let Some(key) = self.under() else { return };
         unsafe { SetCapture(self.input) };
         if key == Key::Line {
+            self.air.borrow_mut().grab();
             self.hand = Hand::Sizes {
                 from: y,
                 tile: self.settings.tile,
@@ -1173,6 +1222,7 @@ impl Dock {
     /// The button was let go.
     fn release(&mut self) {
         self.press(None);
+        self.air.borrow_mut().let_go();
         unsafe {
             let _ = KillTimer(Some(self.input), HOLDS);
             let _ = ReleaseCapture();
@@ -1260,6 +1310,7 @@ impl Dock {
         unsafe {
             let _ = KillTimer(Some(self.input), HOLDS);
         }
+        self.air.borrow_mut().grab();
         self.hand = Hand::Carries {
             app: Box::new(item.app),
             window: Box::new(window),
@@ -1329,10 +1380,15 @@ impl Dock {
     }
 
     fn dragged(&mut self, told: drops::Told) -> bool {
+        if !matches!(self.hand, Hand::Free) {
+            return false;
+        }
+        let mat = self.air.borrow().mat;
         let x = match &told {
-            drops::Told::Over(x) | drops::Told::Dropped(x, _) => Some(*x),
+            drops::Told::Over(at) | drops::Told::Dropped(at, _) => Some(*at),
             drops::Told::Left => None,
         };
+        let x = x.filter(|at| mat.has(*at)).map(|at| at.0);
         let own = x.map(|x| self.along(x)).and_then(|x| {
             let own = self.view.update(|view, _, _| view.at(x, Instant::now()));
             own.flatten().map(|own| own.0)
@@ -1430,7 +1486,7 @@ impl Dock {
         self.menu_at = own;
         self.menu.below.set_place(own);
         if let Some(engine) = &self.engine
-            && let Err(error) = engine.capture_now(own, true)
+            && let Err(error) = engine.capture_now(Reader::Dock, own, true)
         {
             eprintln!("The menu has no glass: {error}");
         }
@@ -1450,7 +1506,7 @@ impl Dock {
             key,
             since: Instant::now(),
         };
-        self.air.borrow_mut().grab(screen::everything());
+        self.air.borrow_mut().grab();
         unsafe {
             let _ = ShowWindow(self.menu.hwnd, SW_SHOWNA);
             let _ = RegisterHotKey(
@@ -1483,7 +1539,7 @@ impl Dock {
         unsafe {
             let _ = UnregisterHotKey(Some(self.input), 1);
         }
-        self.air.borrow_mut().grabs = false;
+        self.air.borrow_mut().let_go();
         let over = {
             let (_, y) = self.pointer();
             let high = (self.metrics.high() + view::BELOW) * self.screen.scale;
@@ -1513,7 +1569,7 @@ impl Dock {
         self.menu.below.release_texture();
         overlay::rest(self.menu.hwnd);
         if let Some(engine) = &self.engine {
-            engine.set_active(false);
+            engine.set_active(Reader::Dock, false);
         }
     }
 
@@ -1557,7 +1613,7 @@ impl Dock {
                 apps::hide(running);
             }
             (Act::Quit, Some(running)) => apps::quit(running),
-            (Act::ForceQuit, Some(running)) => apps::force_quit(running),
+            (Act::ForceQuit, _) => apps::force_quit(&app.key, &self.snapshot.running),
             (Act::Reveal, _) => apps::reveal(app),
             (Act::Login, _) => {
                 apps::set_opens_at_login(app, !apps::opens_at_login(app));
