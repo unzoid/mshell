@@ -179,6 +179,8 @@ pub struct DockView {
     row: Layer,
     lens: Way,
     pointer: Option<f64>,
+    /// On its way to a place that isn't the pointer of the user.
+    glides: Option<Way>,
     hot: Option<Key>,
     pressed: Option<Key>,
     quiet: bool,
@@ -187,6 +189,8 @@ pub struct DockView {
     /// What the pointer carries, so that only its room is left.
     carried: Option<Key>,
     laid: Row,
+    /// What stays where it is while the rest makes room, and how much it does.
+    fixed: Option<(Key, Way)>,
     /// Hears where everything is, with every frame.
     pub hears: Option<Hears>,
 }
@@ -223,12 +227,14 @@ impl DockView {
             row,
             lens: Way::at(0.),
             pointer: None,
+            glides: None,
             hot: None,
             pressed: None,
             quiet: false,
             away: Way::at(0.),
             carried: None,
             laid: Row::default(),
+            fixed: None,
             hears: None,
         }
     }
@@ -304,6 +310,9 @@ impl DockView {
             self.lens.go(to, motion::magnifies(left), now);
         }
         self.pointer = x.or(self.pointer);
+        if x.is_some() {
+            self.glides = None;
+        }
         let hot = x.and_then(|x| self.at(x, now)).map(|own| own.0);
         self.hot = hot.filter(|own| *own != Key::Line);
         // A name is there at once. Between two things it is gone at once, and it only fades when
@@ -315,6 +324,28 @@ impl DockView {
         } else {
             self.label.seen.go(0., motion::NAME_LEAVES, now);
         }
+    }
+
+    /// Magnifies at `x` without a pointer there.
+    pub fn show_at(&mut self, x: f64, now: Instant) {
+        let mut glides = self.glides.take();
+        let from = glides
+            .as_ref()
+            .map(|own| own.value(now))
+            .or(self.pointer)
+            .filter(|_| self.lens.value(now) > 0.);
+        self.point(Some(x), now);
+        if glides.as_ref().is_none_or(|own| own.to() != x) {
+            glides = Some(Way::start(from.unwrap_or(x), x, motion::SLIDES, now));
+        }
+        self.glides = glides;
+    }
+
+    /// The middle of the first thing and of the last one, without magnification.
+    pub fn ends(&self, now: Instant) -> (f64, f64) {
+        let row = geometry::row(&self.widths(now), self.metrics, None);
+        let half = self.metrics.pad() + self.metrics.cell() / 2.;
+        (row.left + half, row.right - half)
     }
 
     /// What is at `x`, and where the middle of that is.
@@ -363,6 +394,15 @@ impl DockView {
         self.away.go(f64::from(u8::from(away)), motion::HIDES, now);
     }
 
+    /// A menu that points to `key` would else point to something else once the Dock magnifies.
+    pub fn fix(&mut self, key: Option<Key>, now: Instant) {
+        match (key, &mut self.fixed) {
+            (Some(key), _) => self.fixed = Some((key, Way::at(1.))),
+            (None, Some((_, much))) => much.go(0., motion::magnifies(self.metrics.large), now),
+            (None, None) => (),
+        }
+    }
+
     pub fn carry(&mut self, key: Option<Key>) {
         self.carried = key;
     }
@@ -382,7 +422,20 @@ impl DockView {
 
     /// Lets go of what has left, and returns whether something is still on its way.
     fn step(&mut self, now: Instant) -> bool {
-        let mut moves = self.lens.moves(now) || self.label.seen.moves(now) || self.away.moves(now);
+        if self
+            .fixed
+            .as_ref()
+            .is_some_and(|own| own.1.value(now) <= 0.)
+        {
+            self.fixed = None;
+        }
+        let fixed = self.fixed.as_ref().is_some_and(|own| own.1.moves(now));
+        let glides = self.glides.as_ref().is_some_and(|own| own.moves(now));
+        let mut moves = glides
+            || fixed
+            || self.lens.moves(now)
+            || self.label.seen.moves(now)
+            || self.away.moves(now);
         self.tiles.retain_mut(|own| {
             if own.lands.is_some_and(|lands| now >= lands) {
                 (own.hops, own.lands) = (None, None);
@@ -404,10 +457,20 @@ impl DockView {
         let strength = self.lens.value(now);
         let magnifies = self.metrics.large > self.metrics.tile;
         let lens = self
-            .pointer
+            .glides
+            .as_ref()
+            .map(|own| own.value(now))
+            .or(self.pointer)
             .filter(|_| magnifies && strength > 0.)
             .map(|at| Lens { at, strength });
         self.laid = geometry::row(&widths, self.metrics, lens);
+        if let Some((key, much)) = &self.fixed
+            && let Some(at) = self.tiles.iter().position(|own| own.face.key == *key)
+        {
+            let rests = geometry::row(&widths, self.metrics, None).places[at].middle;
+            let more = (rests - self.laid.places[at].middle) * much.value(now);
+            self.laid.shift(more);
+        }
         let high = self.metrics.high();
         let away = self.away.value(now) * (high + BELOW);
         let (middle, bottom) = (view.0 / 2., view.1 - BELOW + away);

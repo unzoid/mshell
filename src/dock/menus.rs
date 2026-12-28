@@ -1,4 +1,5 @@
 //! What the menus of the Dock say, and what each row of them does.
+use super::menu::SLIDER;
 use super::{
     model::Item,
     settings::{Icons, Settings, TINTS},
@@ -19,7 +20,7 @@ pub enum Act {
     Reveal,
     Empty,
     Hiding,
-    Magnification,
+    Magnification(bool),
     Genie(bool),
     Look(usize),
     Tint(usize),
@@ -42,7 +43,7 @@ impl Act {
             Self::Reveal => "reveal".into(),
             Self::Empty => "empty".into(),
             Self::Hiding => "hiding".into(),
-            Self::Magnification => "magnification".into(),
+            Self::Magnification(on) => format!("magnification:{}", u8::from(on)),
             Self::Genie(on) => format!("genie:{}", u8::from(on)),
             Self::Look(at) => format!("look:{at}"),
             Self::Tint(at) => format!("tint:{at}"),
@@ -66,7 +67,7 @@ impl Act {
             "reveal" => Self::Reveal,
             "empty" => Self::Empty,
             "hiding" => Self::Hiding,
-            "magnification" => Self::Magnification,
+            "magnification" => Self::Magnification(value == 1),
             "genie" => Self::Genie(value == 1),
             "look" => Self::Look(value as usize),
             "tint" => Self::Tint(value as usize),
@@ -159,6 +160,7 @@ pub fn of_dock(own: &Settings) -> Menu {
         row(Act::Genie(true), "Genie Effect").checked(own.genie),
         row(Act::Genie(false), "Scale Effect").checked(!own.genie),
     ];
+    let size = MenuItem::new(format!("{SLIDER}{}", own.magnified()), "Size");
     let mut icons = vec![below("Icon Style", looks)];
     if own.icons == Icons::Tinted {
         icons.push(below("Tint Color", tints));
@@ -166,7 +168,11 @@ pub fn of_dock(own: &Settings) -> Menu {
     Menu::new()
         .section(MenuSection::new([
             row(Act::Hiding, turn(own.hides, "Hiding")),
-            row(Act::Magnification, turn(own.magnifies, "Magnification")),
+            row(
+                Act::Magnification(!own.magnifies),
+                turn(own.magnifies, "Magnification"),
+            ),
+            below("Magnification Size", [size]),
             below("Minimize Using", effects),
         ]))
         .section(MenuSection::new(icons))
@@ -195,7 +201,13 @@ mod tests {
             for item in menu.sections.iter().flat_map(|own| &own.items) {
                 let inner = item.submenu.iter().flat_map(|own| &own.sections);
                 let inner: Vec<_> = inner.flat_map(|own| &own.items).collect();
-                for item in if inner.is_empty() { vec![item] } else { inner } {
+                for item in if inner.iter().any(|own| own.id.starts_with(SLIDER)) {
+                    continue;
+                } else if inner.is_empty() {
+                    vec![item]
+                } else {
+                    inner
+                } {
                     let act = Act::from_id(&item.id).unwrap_or_else(|| panic!("{}", item.id));
                     assert_eq!(act.id(), item.id.as_ref());
                     seen += 1;

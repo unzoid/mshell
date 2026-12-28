@@ -22,11 +22,11 @@ The Dock follows macOS 27 in the Dark appearance. It shows the Finder, the apps 
 - Drag icons to sort them. An icon that is pulled out of the Dock is no longer kept there.
 - Minimized windows fly into the Dock and show a live picture of themselves with the icon of their app. Click one to get it back.
 - Drop files on an app to open them with it, or on the Trash to move them to the Recycle Bin. Windows asks first when a file can only be deleted for good, such as one on a network drive. **Empty Trash** asks first too.
-- Drag the line up or down to resize the Dock. Right-click it for hiding, magnification, the Genie or Scale effect, the Windows taskbar and the look of icons.
+- Drag the line up or down to resize the Dock. Right-click it for hiding, magnification and its size, the Genie or Scale effect, the Windows taskbar and the look of icons.
 
 **Icon Style** offers Default, Dark, Clear and Tinted. **Tint Color** appears while Tinted is chosen. Windows icons have no layers, so `crates/icon-looks` finds the plate and the sign in the finished picture and lights them again. Some icons come out simpler than their macOS counterparts. The gloss and tint math starts from [IconKit](https://github.com/jhao941/IconKit). Its MIT license is in `crates/icon-looks/IconKit-LICENSE.txt` and in `notices/IconKit.txt` of the portable folder.
 
-Settings are in `%LOCALAPPDATA%\Glass Shell\dock.json`. `tint` takes any color as `#rrggbb`, and `magnified_size` goes up to 128.
+Settings are in `%LOCALAPPDATA%\Glass Shell\dock.json`. `tint` takes any color as `#rrggbb`. `size` and `magnified_size` go from 16 to 128.
 
 The Dock hides while an app fills the screen, such as a game or a film. The Genie stays off while VALORANT runs. Nothing is injected into other programs. For its own animation the Dock turns off the minimize animation of Windows for open windows. A second small process waits for the end of the first one, and gives the taskbar and those animations back even after a crash. The animations only come back once VALORANT is closed. If that second process can't start, the taskbar and the animations stay as they are.
 

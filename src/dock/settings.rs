@@ -120,6 +120,20 @@ impl Settings {
         }
     }
 
+    /// How much magnification there is, from 0 for none to 1 for the most.
+    pub fn magnified(&self) -> f64 {
+        let more = self.metrics().large - self.tile;
+        (more / (TILES.end() - self.tile).max(1.)).clamp(0., 1.)
+    }
+
+    pub fn magnify(&mut self, part: f64) {
+        let large = self.tile + (TILES.end() - self.tile) * part.clamp(0., 1.);
+        self.magnifies = large.round() > self.tile;
+        if self.magnifies {
+            self.large = large.round();
+        }
+    }
+
     pub fn is_pinned(&self, key: &AppKey) -> bool {
         self.pins.iter().any(|own| own.key == *key)
     }
@@ -244,6 +258,24 @@ mod tests {
         };
         let text = own.write().to_string();
         assert_eq!(Settings::read(&serde_json::from_str(&text).unwrap()), own);
+    }
+
+    #[test]
+    fn magnification_goes_from_the_tile_to_the_most() {
+        let mut own = Settings::default();
+        assert_eq!(own.magnified(), 0.);
+        own.magnify(0.5);
+        assert_eq!((own.magnifies, own.large), (true, 96.));
+        assert_eq!(own.magnified(), 0.5);
+        own.magnify(2.);
+        assert_eq!(own.metrics().large, 128.);
+        // Without any, it is off, and turning it on again brings back what it was.
+        own.magnify(0.);
+        assert_eq!((own.magnifies, own.large), (false, 128.));
+        own.tile = 128.;
+        own.magnify(1.);
+        assert!(!own.magnifies);
+        assert_eq!(own.magnified(), 0.);
     }
 
     #[test]

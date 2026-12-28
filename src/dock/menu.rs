@@ -43,6 +43,12 @@ pub const TAIL: Tail = Tail {
 /// The shadow reaches this far.
 pub const AROUND: f32 = 44.;
 
+/// An item whose id begins like this is a slider, and the rest of the id is where it stands.
+pub const SLIDER: &str = "slider:";
+const SLIDER_HIGH: f32 = 46.;
+const SLIDER_WIDE: f32 = 190.;
+const KNOB: (f32, f32) = (22., 14.);
+
 const BLINK: Duration = Duration::from_millis(55);
 const FADE: Duration = Duration::from_millis(150);
 /// A menu beside a row waits for the pointer to stay there.
@@ -59,6 +65,8 @@ pub enum Told {
 enum Row {
     Line,
     Item(Box<MenuItem>),
+    /// From 0 to 1.
+    Slider(f32),
 }
 
 impl Row {
@@ -66,6 +74,7 @@ impl Row {
         match self {
             Self::Line => LINE,
             Self::Item(_) => ROW,
+            Self::Slider(_) => SLIDER_HIGH,
         }
     }
 }
@@ -86,20 +95,25 @@ impl Level {
                 rows.push(Row::Line);
             }
             let items = section.items.iter().cloned();
-            rows.extend(items.map(|own| Row::Item(Box::new(own))));
+            rows.extend(items.map(|own| {
+                let stands = own.id.strip_prefix(SLIDER).and_then(|own| own.parse().ok());
+                stands.map_or_else(|| Row::Item(Box::new(own)), Row::Slider)
+            }));
         }
         let items = || {
             rows.iter().filter_map(|own| match own {
                 Row::Item(item) => Some(&**item),
-                Row::Line => None,
+                Row::Line | Row::Slider(_) => None,
             })
         };
+        let slides = rows.iter().any(|own| matches!(own, Row::Slider(_)));
+        let least = if slides { SLIDER_WIDE } else { LEAST };
         let checks = items().any(|own| own.checked);
         let long = |own: &MenuItem| {
             let arrow = if own.submenu.is_some() { ARROW } else { 0. };
             width(&own.title, window).ceil().min(MOST) + arrow
         };
-        let wide = items().map(long).fold(LEAST, f32::max);
+        let wide = items().map(long).fold(least, f32::max);
         let edges = 2. * (INSET + INDENT) + if checks { CHECK } else { 0. };
         let high: f32 = rows.iter().map(Row::high).sum();
         let size = size(px((wide + edges).ceil()), px(high + 2. * INSET));
@@ -116,6 +130,26 @@ impl Level {
         INSET + self.rows[..at].iter().map(Row::high).sum::<f32>()
     }
 
+    /// The slider at a place of the window.
+    fn slider(&self, at: Point<Pixels>) -> Option<usize> {
+        let y = f32::from(at.y - self.place.top());
+        let on = |row: &usize| {
+            let top = self.top(*row);
+            matches!(self.rows[*row], Row::Slider(_)) && (top..top + SLIDER_HIGH).contains(&y)
+        };
+        let all = 0..self.rows.len();
+        all.into_iter()
+            .find(on)
+            .filter(|_| self.place.contains(&at))
+    }
+
+    /// Where a slider stands when its knob is below `x`.
+    fn stands(&self, x: Pixels) -> f32 {
+        let ends = INSET + INDENT + KNOB.0 / 2.;
+        let way = f32::from(self.place.size.width) - 2. * ends;
+        ((f32::from(x - self.place.left()) - ends) / way).clamp(0., 1.)
+    }
+
     /// The row at a place of the window that something can be done with.
     fn row(&self, at: Point<Pixels>) -> Option<usize> {
         if !self.place.contains(&at) {
@@ -130,7 +164,7 @@ impl Level {
     fn item(&self, at: usize) -> Option<&MenuItem> {
         match self.rows.get(at)? {
             Row::Item(item) => Some(item),
-            Row::Line => None,
+            Row::Line | Row::Slider(_) => None,
         }
     }
 }
@@ -174,6 +208,10 @@ pub struct MenuView {
     stage: Stage,
     /// The row whose menu opens in a moment.
     waits: Option<gpui::Task<()>>,
+    /// The slider in the hand, as its level and row.
+    holds: Option<(usize, usize)>,
+    /// Where the slider stands since it was moved.
+    stands: Option<f32>,
     tells: Rc<dyn Fn(Told)>,
 }
 
@@ -186,6 +224,8 @@ impl MenuView {
             tip: Point::default(),
             stage: Stage::Open,
             waits: None,
+            holds: None,
+            stands: None,
             tells: Rc::new(tells),
         }
     }
@@ -215,6 +255,39 @@ impl MenuView {
         own.place.origin = point(x, tip.y - px(TAIL.high as f32) - room.height);
         (self.levels, self.tip) = (vec![own], tip);
         (self.stage, self.waits) = (Stage::Open, None);
+        (self.holds, self.stands) = (None, None);
+    }
+
+    /// Takes over what the first menu says now. It stays where it is.
+    pub fn renew(&mut self, menu: &Menu, window: &Window) {
+        if let Some(own) = self.levels.first_mut() {
+            own.rows = Level::new(menu, window).rows;
+        }
+    }
+
+    /// Takes the slider that is there into the hand, and returns where it stands now.
+    pub fn grab(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<f64> {
+        let own = self.levels.iter().enumerate().rev();
+        self.holds = own
+            .filter(|_| self.is_open())
+            .find_map(|(level, own)| Some((level, own.slider(at)?)));
+        self.slide(at, cx)
+    }
+
+    /// Moves the slider in the hand, and returns where it stands now.
+    pub fn slide(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<f64> {
+        let (level, row) = self.holds?;
+        let own = self.levels.get_mut(level)?;
+        let stands = own.stands(at.x);
+        own.rows[row] = Row::Slider(stands);
+        self.stands = Some(stands);
+        cx.notify();
+        Some(stands.into())
+    }
+
+    /// Whether there was a slider in the hand, which has none now.
+    pub fn let_go(&mut self) -> bool {
+        self.holds.take().is_some()
     }
 
     pub fn is_open(&self) -> bool {
@@ -237,8 +310,9 @@ impl MenuView {
             let at = (0..own.rows.len()).find(|at| {
                 let item = own.item(*at);
                 item.is_some_and(|item| item.title.as_ref() == title)
+                    || title == "slider" && matches!(own.rows[*at], Row::Slider(_))
             })?;
-            let y = own.place.top() + px(own.top(at) + ROW / 2.);
+            let y = own.place.top() + px(own.top(at) + own.rows[at].high() / 2.);
             Some(point(own.place.center().x, y))
         })
     }
@@ -321,6 +395,11 @@ impl MenuView {
             return;
         };
         let mut own = Level::new(&menu, window);
+        for row in &mut own.rows {
+            if let (Row::Slider(at), Some(stands)) = (row, self.stands) {
+                *at = stands;
+            }
+        }
         let (side, over) = (own.place.size, px(INSET - 1.));
         let right = from.place.right() - over;
         let x = if right + side.width <= window.viewport_size().width - px(8.) {
@@ -349,6 +428,7 @@ impl MenuView {
                         .bg(white(0.14)),
                 );
             }
+            Row::Slider(at) => return place.child(slider(*at)),
             Row::Item(item) => item,
         };
         let color = white(match (item.enabled, lit) {
@@ -388,6 +468,64 @@ impl MenuView {
                 }),
         )
     }
+}
+
+/// As in the settings of a Mac, with what its ends are below it.
+fn slider(at: f32) -> gpui::Div {
+    let part = |own: gpui::Div| own.absolute().top(px(16.)).h(px(4.)).rounded_full();
+    let ends = INSET + INDENT;
+    let rail = div()
+        .absolute()
+        .left(px(ends + KNOB.0 / 2.))
+        .right(px(ends + KNOB.0 / 2.))
+        .top_0()
+        .h_full()
+        .child(
+            part(div())
+                .left(px(-KNOB.0 / 2.))
+                .right(px(-KNOB.0 / 2.))
+                .bg(white(0.2)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(-KNOB.0 / 2.))
+                .right_0()
+                .top_0()
+                .h_full()
+                .child(
+                    part(div())
+                        .left_0()
+                        .w(gpui::relative(at))
+                        .bg(gpui::rgb(0x0a84ff)),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(gpui::relative(at))
+                .top(px(18. - KNOB.1 / 2.))
+                .ml(px(-KNOB.0 / 2.))
+                .w(px(KNOB.0))
+                .h(px(KNOB.1))
+                .rounded_full()
+                .bg(gpui::white())
+                .shadow_sm(),
+        );
+    let end = || {
+        div()
+            .absolute()
+            .top(px(27.))
+            .text_size(px(10.8))
+            .text_color(white(0.55))
+    };
+    div()
+        .relative()
+        .w_full()
+        .h(px(SLIDER_HIGH))
+        .child(rail)
+        .child(end().left(px(ends)).child("Small"))
+        .child(end().right(px(ends)).child("Large"))
 }
 
 fn white(alpha: f32) -> Hsla {

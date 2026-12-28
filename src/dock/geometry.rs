@@ -151,6 +151,14 @@ impl Lens {
 }
 
 impl Row {
+    pub fn shift(&mut self, more: f64) {
+        self.left += more;
+        self.right += more;
+        for own in &mut self.places {
+            own.middle += more;
+        }
+    }
+
     /// What is at `x`.
     pub fn at(&self, x: f64, widths: &[f64], metrics: Metrics) -> Option<usize> {
         self.places.iter().zip(widths).position(|(place, wide)| {

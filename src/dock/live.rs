@@ -347,6 +347,47 @@ fn drive(older: Turn) {
         })
     });
 
+    // The slider in the menu of the line magnifies it, and shows how much while it moves.
+    let own = place(&Key::Line);
+    mouse(WM_RBUTTONDOWN, own);
+    mouse(WM_RBUTTONUP, own);
+    mouse(WM_MOUSEMOVE, in_menu("Magnification Size"));
+    let knob = in_menu("slider");
+    mouse(WM_LBUTTONDOWN, knob);
+    assert_eq!(with(|dock| dock.metrics.large), 104.);
+    mouse(WM_MOUSEMOVE, (knob.0 + 400, knob.1 - 200));
+    assert_eq!(with(|dock| dock.metrics.large), 128.);
+    assert_eq!(
+        kept(&folder)["magnification"],
+        false,
+        "it is still in the hand"
+    );
+    in_menu("Turn Magnification Off");
+    wait("the Dock shows it", |dock| {
+        let all: Vec<_> = dock.items.iter().map(Item::key).collect();
+        let sizes = dock.view.update(|view, _, _| {
+            let places = all.iter().filter_map(|own| view.place(own));
+            places.map(|own| own.1).fold(0., f64::max)
+        });
+        sizes.unwrap() > dock.metrics.art() * 1.4
+    });
+    mouse(WM_LBUTTONUP, (knob.0 + 400, knob.1 - 200));
+    assert!(with(|dock| dock.menu_is_open()));
+    assert_eq!(kept(&folder)["magnified_size"], 128.);
+    assert_eq!(kept(&folder)["magnification"], true);
+    mouse(WM_LBUTTONDOWN, knob);
+    mouse(WM_LBUTTONUP, knob);
+    assert_eq!(kept(&folder)["magnified_size"], 104.);
+    click(in_menu("Turn Magnification Off"));
+    wait("the menu is gone", |dock| !dock.menu_is_open());
+    until("it is off", || {
+        (kept(&folder)["magnification"] == false).then_some(())
+    });
+    assert_eq!(kept(&folder)["magnified_size"], 104.);
+    wait("the menu is hidden", |dock| unsafe {
+        !IsWindowVisible(dock.menu.hwnd).as_bool()
+    });
+
     // It hides, and comes when the pointer is at the edge.
     let own = place(&Key::Line);
     mouse(WM_RBUTTONDOWN, own);

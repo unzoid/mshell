@@ -335,6 +335,8 @@ struct Dock {
     /// one of us still looks after them.
     waits: Option<Instant>,
     hand: Hand,
+    /// The slider for the magnification was used in the menu that is open.
+    magnifies: bool,
     moved: Option<Moved>,
     began: Instant,
     shown: bool,
@@ -430,6 +432,7 @@ impl Dock {
             prepared: HashSet::new(),
             waits: None,
             hand: Hand::Free,
+            magnifies: false,
             moved: None,
             began: Instant::now(),
             shown: false,
@@ -781,7 +784,16 @@ impl Dock {
         Style {
             look: self.settings.look(),
             small: side(self.metrics.art()),
-            large: (self.metrics.large > self.metrics.tile).then(|| side(self.metrics.large_art())),
+            // All sizes are seen while the slider moves, and the largest does for each of them.
+            large: if self.magnifies {
+                let most = Metrics {
+                    large: *TILES.end(),
+                    ..self.metrics
+                };
+                Some(side(most.large_art()))
+            } else {
+                (self.metrics.large > self.metrics.tile).then(|| side(self.metrics.large_art()))
+            },
         }
     }
 
@@ -1179,8 +1191,16 @@ impl Dock {
             }
             Hand::Menu { .. } => {
                 let to = self.in_menu(x, y);
-                self.menu
-                    .update(|menu, window, cx| menu.point(to, window, cx));
+                let slides = self.menu.update(|menu, _, cx| menu.slide(to, cx));
+                if let Some(Some(part)) = slides {
+                    self.magnify(part);
+                    if buttons & MK_LBUTTON.0 as usize == 0 {
+                        self.magnified();
+                    }
+                } else {
+                    self.menu
+                        .update(|menu, window, cx| menu.point(to, window, cx));
+                }
             }
         }
     }
@@ -1201,7 +1221,9 @@ impl Dock {
         let (x, y) = self.pointer();
         if let Hand::Menu { .. } = self.hand {
             let to = self.in_menu(x, y);
-            if self.menu.update(|menu, _, _| menu.covers(to)) != Some(true) {
+            if let Some(Some(part)) = self.menu.update(|menu, _, cx| menu.grab(to, cx)) {
+                self.magnify(part);
+            } else if self.menu.update(|menu, _, _| menu.covers(to)) != Some(true) {
                 self.dismiss();
             }
             return;
@@ -1228,7 +1250,9 @@ impl Dock {
             Hand::Free => {}
             Hand::Menu { key, since } => {
                 self.hand = Hand::Menu { key, since };
-                self.choose();
+                if !self.magnified() {
+                    self.choose();
+                }
             }
             Hand::Presses { key, .. } => {
                 let same = self.under().as_ref() == Some(&key);
@@ -1560,6 +1584,47 @@ impl Dock {
         }
     }
 
+    /// Magnifies this much from now on, and shows it in the part of the Dock beside the menu.
+    fn magnify(&mut self, part: f64) {
+        let before = self.settings.metrics();
+        self.settings.magnify(part);
+        let own = self.settings.metrics();
+        let changes = (own.large > own.tile) != (before.large > before.tile);
+        self.magnifies = true;
+        if own != before {
+            self.refresh();
+        }
+        let far = 2.5 * self.metrics.cell();
+        let left = self.along(self.menu_at.x) - far;
+        let right = self.along(self.menu_at.x + self.menu_at.w as i32) + far;
+        let menu = changes.then(|| menus::of_dock(&self.settings));
+        self.view.update(|view, _, cx| {
+            let now = Instant::now();
+            let (first, last) = view.ends(now);
+            view.fix(Some(Key::Line), now);
+            let at = if left < first && right <= last {
+                right
+            } else {
+                left
+            };
+            view.show_at(at.max(first).min(last), now);
+            cx.notify();
+        });
+        if let Some(menu) = menu {
+            self.menu
+                .update(|view, window, _| view.renew(&menu, window));
+        }
+    }
+
+    /// The slider was let go, if there was one in the hand.
+    fn magnified(&mut self) -> bool {
+        let done = self.menu.update(|menu, _, _| menu.let_go()) == Some(true);
+        if done {
+            self.settings.save();
+        }
+        done
+    }
+
     fn choose(&mut self) {
         let (x, y) = self.pointer();
         let to = self.in_menu(x, y);
@@ -1576,7 +1641,12 @@ impl Dock {
 
     /// The menu still fades, but it no longer takes the mouse.
     fn give_back(&mut self) {
+        // The Escape key also closes it while the slider is in the hand.
+        self.magnified();
         self.hand = Hand::Free;
+        if std::mem::take(&mut self.magnifies) {
+            self.refresh();
+        }
         unsafe {
             let _ = UnregisterHotKey(Some(self.input), 1);
         }
@@ -1589,6 +1659,7 @@ impl Dock {
         self.view.update(|view, _, cx| {
             view.set_quiet(false);
             view.press(None);
+            view.fix(None, Instant::now());
             if !over {
                 view.point(None, Instant::now());
             }
@@ -1677,7 +1748,7 @@ impl Dock {
         let own = &mut self.settings;
         match act {
             Act::Hiding => own.hides = !own.hides,
-            Act::Magnification => own.magnifies = !own.magnifies,
+            Act::Magnification(on) => own.magnifies = on,
             Act::Genie(on) => own.genie = on,
             Act::Look(at) => own.icons = Icons::ALL[at.min(Icons::ALL.len() - 1)].0,
             Act::Tint(at) => own.tint = TINTS[at.min(TINTS.len() - 1)].1,

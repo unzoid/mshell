@@ -7,7 +7,7 @@ use super::{
     menu::MenuView,
     menus,
     model::Item,
-    settings::TINTS,
+    settings::{Settings, TINTS},
     view::{self, Art, DockView, Face, Key, Kind, image},
 };
 use gpui::{
@@ -149,6 +149,15 @@ impl Film {
                 cx.notify();
             });
         self.cx.run_until_parked_with_frame();
+    }
+
+    fn menus(&mut self, act: impl FnOnce(&mut MenuView, &mut Window, &mut Context<MenuView>)) {
+        let own = self.menu.clone();
+        own.update_in(&mut self.cx, |own, window, cx| {
+            act(own, window, cx);
+            cx.notify();
+        });
+        self.pass(400);
     }
 
     pub fn pass(&mut self, millis: u64) {
@@ -321,4 +330,42 @@ fn film_dock_magnifies() {
     });
     film.pass(800);
     film.keep("magnified");
+}
+
+#[test]
+#[ignore = "requires a headless D3D11 renderer and GLASS_DOCK_FILM"]
+fn film_dock_slider() {
+    let picture = Pixmap::load_png(folder().join("grounds/forest.png")).unwrap();
+    // It has to be as high as the menu.
+    let mut high = Pixmap::new(picture.width(), 800).unwrap();
+    let below = 800 - picture.height() as i32;
+    for y in [below - picture.height() as i32, below] {
+        let how = tiny_skia::PixmapPaint::default();
+        high.draw_pixmap(0, y, picture.as_ref(), &how, Default::default(), None);
+    }
+    let picture = high;
+    let mut settings = Settings::default();
+    settings.magnify(0.6);
+    let mut film = Film::new(&picture, settings.metrics());
+    let sample = film.sample(Look::Default);
+    film.set(|dock, now| dock.show(sample, now));
+    let mut middle = 0.;
+    film.set(|dock, now| {
+        middle = dock.place(&Key::Line).unwrap().0;
+        dock.set_quiet(true);
+        dock.fix(Some(Key::Line), now);
+        dock.press(Some(Key::Line));
+        dock.show_at(middle - 27. - 2.5 * settings.metrics().cell(), now);
+    });
+    let up = view::BELOW + film.metrics.high() + view::TIP;
+    let tip_x = middle as f32;
+    film.menus(|own, window, _| {
+        let room = window.viewport_size();
+        let tip = point(room.width / 2. + px(tip_x), room.height - px(up as f32));
+        own.present(&menus::of_dock(&settings), tip, window);
+    });
+    film.menus(|own, window, cx| {
+        own.point(own.finds("Magnification Size").unwrap(), window, cx);
+    });
+    film.keep("slider");
 }
