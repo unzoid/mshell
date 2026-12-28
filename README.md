@@ -57,7 +57,7 @@ Spotlight uses the signed-in **Codex**, **Claude Code** or **Antigravity** CLI o
 
 The app looks for `codex.exe`, `claude.exe` and `agy.exe` on PATH and in common install locations, including T3’s active Antigravity build. It runs each request in a temporary directory, with prompts passed through standard input. Missing CLIs, expired logins and unavailable models do not trigger automatic fallback to another account. Claude and Antigravity stream text as it arrives. Codex supplies its answer when the turn completes.
 
-Spotlight uses two unhinted cuts of Inter 4.1, spaced to match SF Pro in macOS captures: Glass Text for small sizes and Glass Display from 17pt. `tools/fonts.py` builds them. The license is in `assets/fonts/OFL.txt` in the source and `notices/Inter.txt` in the portable folder.
+Spotlight uses two unhinted cuts of Inter 4.1, spaced to match SF Pro in macOS captures: Glass Text for small sizes and Glass Display from 17pt. The weather widget has a light cut with only digits. `tools/fonts.py` builds them. The license is in `assets/fonts/OFL.txt` in the source and `notices/Inter.txt` in the portable folder.
 
 The monochrome Codex, Claude and Antigravity symbols use paths from [Lobe Icons](https://github.com/lobehub/lobe-icons) 1.107.0. The portable folder includes the MIT license in `notices/Lobe-Icons.txt`.
 
@@ -86,9 +86,25 @@ Click the two-switch icon beside the clock. On the desktop, Control Center reads
 - In Preview all switches change sample values only.
 - Choose Edit Controls and click two matching shapes to swap them for this session. Three connection tiles and four small circular tiles can move. Click Done or press Escape to finish. Gaps between modules pass clicks through to the underlying window.
 
+## Appearance
+
+Choose Appearance… in the Finder or View menu, or in the menu of the Dock's divider.
+
+- **Liquid Glass** goes from very clear on the left, over the default in the middle, to almost solid on the right. It changes the blur of the menus, panels, Control Center, Dock, Spotlight, widgets and the right-click menu at once. The colour of the glass stays as it is, like on macOS.
+- **Icon & widget style** is Default, Dark, Clear or Tinted, for the Dock and the widgets.
+- **Show Widgets** puts the weather, a clock and the month on the desktop, below all windows. They let clicks through and never take the focus. The glass shows the wallpaper file of Windows, so an animated wallpaper of another app isn't seen in it. They are on the left when the desktop has no icons, otherwise on the right, and only on the main screen.
+- **Weather For** is the city. Nothing is requested before there is one. A city that was chosen in the taskbar of widgets is taken over. The forecast comes from [Open-Meteo](https://open-meteo.com), which gets the coordinates of the city. Degrees follow the region of Windows.
+- **Mac Menu on Right-Click** shows the commands of Explorer in a glass menu, on the desktop and in Explorer windows.
+
+The choices are kept in `%LOCALAPPDATA%\Glass Shell\shell.json`.
+
+## Right-click menu
+
+A mouse hook listens only while Explorer or the desktop is in front. A helper process asks Windows for the menu, so extensions of other apps run there and not in the shell. Nothing is injected into Explorer. Shift+right-click, or Show Windows Menu, opens the menu of Windows, and so does anything the shell isn't sure of. Menus inside other apps, Open and Save dialogs, windows run as administrator, and menus opened with the keyboard stay those of Windows. Commands that only exist in the short menu of Windows 11 are missing.
+
 ## Rendering
 
-[GPUI-Glass](https://github.com/unzoid/GPUI-Glass/tree/e2e80a24388ba4dadf7d2def3a5391ad9db0a627) renders 12 Clear glass shapes for Control Center. The 64 pt tiles, 140 pt player and 24 pt edit pill each use a lens sized to their shorter dimension. The dark tint and highlight strength are calibrated from the MacBook screenshots. The blur is 1.5 pt, twice that of GPUI-Glass Clear, to quiet text behind the controls. The panels inside Control Center use the same Clear tint and rim with a 3 pt blur, fitted to a MacBook screenshot of the Bluetooth panel. Menu dropdowns use Regular glass.
+[GPUI-Glass](https://github.com/unzoid/GPUI-Glass/tree/e2e80a24388ba4dadf7d2def3a5391ad9db0a627) renders 12 Clear glass shapes for Control Center. The 64 pt tiles, 140 pt player and 24 pt edit pill each use a lens sized to their shorter dimension. The tint, the light along the edges and the soft blur between the tiles are fitted to MacBook screenshots. With the glass slider in the middle, the blur is 5 pt in a tile and 6 pt in a panel. Menu dropdowns use Regular glass.
 
 Two neutral D3D11 passes isolate light, shadow and edge coverage. A third draws the lens over the backdrop. On the desktop a transparent, click-through window carries the visual layers so the shadow can extend beyond the input region. On hover a tile only fades in a chevron, and a slider shows its thumb. Pressing brightens the glass of the tile. The slider is the Slider component of GPUI-Glass at two thirds of its size. Its white thumb lifts into a clear lens while it is held, and the track stretches when it is pulled past its end. The switches are the Switch component at six sevenths, which is the 54 × 24 pt of macOS. They can be tapped or pulled over. Rows in a panel light up under the pointer in a 294 pt wide shape with 10 pt corners that adds light to the glass. Dragging a compact slider updates just its 64 pt strip. The Display and Sound tiles use continuous 23.5 pt corners on a 64 pt height. Connection tiles and Focus keep their capsule ends.
 

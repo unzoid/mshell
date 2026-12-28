@@ -281,6 +281,45 @@ mod tests {
         }
     }
 
+    /// Only reads what Explorer has.
+    #[test]
+    #[ignore = "requires the desktop of Explorer"]
+    fn the_desktop_has_a_menu_without_its_icons() -> Result<()> {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW},
+            core::w,
+        };
+        unsafe {
+            windows::Win32::System::Ole::OleInitialize(None)?;
+            let top = FindWindowW(w!("Progman"), None)?;
+            let view = FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None)?;
+            let click = Click {
+                root: top.0 as isize,
+                view: view.0 as isize,
+                target: view.0 as isize,
+                pid: 0,
+                desktop: true,
+                x: 0,
+                y: 0,
+            };
+            let shown: IFolderView2 = find(click)?.cast()?;
+            println!("{} selected", shown.ItemCount(SVGIO_SELECTION)?);
+            let menu = background(&SHGetDesktopFolder()?, top)?;
+            let query = Source {
+                context: menu,
+                owner: top,
+                point: Default::default(),
+                directory: None,
+                flags: flags(true, false),
+                view: None,
+            };
+            let (_, menu) = super::super::shell::Native::query(query)?;
+            println!("{} rows", menu.items.len());
+            ensure!(menu.items.len() > 5);
+        }
+        Ok(())
+    }
+
     #[test]
     fn retries_the_hit_item_before_using_a_selection() {
         let mut states = [(false, 1), (true, 0), (true, 2)].into_iter();

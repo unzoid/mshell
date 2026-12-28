@@ -680,6 +680,119 @@ mod tests {
         assert_eq!(heard(), ["dismiss"]);
     }
 
+    struct Desktop(uiui_render::layer::Layer, Entity<Sheet>);
+
+    impl Render for Desktop {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let ground = self.0.clone();
+            let paints = canvas(
+                |_, _, _| {},
+                move |own, (), window, _| uiui_render::paint(&ground, own.origin, own, window),
+            );
+            let over = div().absolute().inset_0().child(self.1.clone());
+            div()
+                .size_full()
+                .child(paints.absolute().inset_0())
+                .child(over)
+        }
+    }
+
+    /// `GLASS_FILM` is the folder the pictures go to.
+    #[test]
+    #[ignore = "requires a headless D3D11 renderer"]
+    fn film_menu() {
+        use gpui::{TestAppContext, size};
+        use uiui_render::{geometry::rect, layer::Contents};
+        let own = |name: &str| std::env::var(name).ok();
+        let folder = std::path::PathBuf::from(own("GLASS_FILM").unwrap());
+        let scale: f32 = own("GLASS_SCALE").map_or(2., |own| own.parse().unwrap());
+        let (w, h) = ((340. * scale) as u32, (420. * scale) as u32);
+        let back = crate::reference::preview_backdrop(w, h, scale);
+        let mut app = TestAppContext::builder()
+            .with_text_system(gpui_platform::current_text_system())
+            .with_renderer_factory(gpui_platform::current_headless_renderer)
+            .build();
+        let below = Rc::new(StageBelow::new());
+        let source = crate::overlay::StaticBackdrop::new(w, h, &back);
+        below.set_source(Some(Arc::new(source)));
+        let ground = uiui_render::layer::Layer::new();
+        ground.set_frame(rect(0., 0., 340., 420.));
+        ground.set_contents(Contents::Image {
+            data: crate::dock::view::image(&back),
+            tint: None,
+        });
+        let handle = app
+            .open_headless_window(size(px(340.), px(420.)), |_, cx| {
+                uiui::init(cx).unwrap();
+                crate::spotlight::ui::register_fonts(cx).unwrap();
+                cx.set_global(uiui::Theme {
+                    appearance: Some(uiui::glass::Appearance::Dark),
+                    ..Default::default()
+                });
+                let sheet =
+                    cx.new(|cx| Sheet::new(Some(below), Rc::new(|_| ()), Rc::new(|| ()), cx));
+                cx.new(|_| Desktop(ground, sheet))
+            })
+            .unwrap();
+        let window = app.platform().window(handle.into()).unwrap();
+        window.simulate_scale_factor_change(scale);
+        app.run_until_parked();
+        let rows = [
+            ("View", "view"),
+            ("Sort by", "arrange"),
+            ("Refresh", "refresh"),
+            ("", ""),
+            ("Paste", "paste"),
+            ("Undo Delete", "undo"),
+            ("Open Git Bash here", ""),
+            ("", ""),
+            ("New", "new"),
+            ("", ""),
+            ("Display settings", ""),
+            ("Personalize", ""),
+        ];
+        let items = rows.iter().enumerate().map(|(i, (label, verb))| {
+            let mut own = item(i as u32 + 1, label);
+            if let Item::Row {
+                verb: to,
+                enabled,
+                submenu,
+                ..
+            } = &mut own
+            {
+                *to = (*verb).into();
+                *enabled = *verb != "paste";
+                *submenu =
+                    matches!(*verb, "view" | "arrange" | "new").then_some(Submenu::Lazy(i as u32));
+            }
+            if label.is_empty() { Item::Line } else { own }
+        });
+        let menu = Menu {
+            items: items.collect(),
+        };
+        for level in [0., 0.5, 1.] {
+            crate::clarity::set_level(level);
+            let (session, _) = Session::heard();
+            let looks = Looks {
+                solid: false,
+                asks: true,
+            };
+            handle
+                .update(&mut app, |own, window, cx| {
+                    own.1.update(cx, |own, cx| {
+                        let at = point(px(40.), px(40.));
+                        own.present(session, &menu, at, looks, window, cx);
+                    });
+                    cx.notify();
+                })
+                .unwrap();
+            app.run_until_parked();
+            let shot = crate::glass::shoot(&mut app, handle.into(), w, h).unwrap();
+            let name = format!("menu-{level}-{scale}.png");
+            shot.save_png(folder.join(name)).unwrap();
+        }
+    }
+
     #[test]
     fn the_window_stays_on_its_screen_and_has_the_pointer() {
         let screen = CaptureRect {

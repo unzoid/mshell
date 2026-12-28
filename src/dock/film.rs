@@ -64,6 +64,9 @@ impl Film {
     /// Over a picture with two pixels for each point, as large as the window will be.
     pub fn new(ground: &Pixmap, metrics: Metrics) -> Self {
         let scale = std::env::var("GLASS_SCALE").map_or(2., |own| own.parse().unwrap());
+        if let Ok(own) = std::env::var("GLASS_LEVEL") {
+            crate::clarity::set_level(own.parse().unwrap());
+        }
         let view = (ground.width() as f32 / 2., ground.height() as f32 / 2.);
         let pixels = |own: f32| (own * scale).round() as u32;
         let mut app = TestAppContext::builder()
