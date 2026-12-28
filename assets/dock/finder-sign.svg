@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="faceGrad" x1="680" y1="76" x2="680" y2="946" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="36%" stop-color="#fcfeff"/>
+      <stop offset="70%" stop-color="#eef9ff"/>
+      <stop offset="100%" stop-color="#dbf2fe"/>
+    </linearGradient>
+    <filter id="faceShadow" x="-18%" y="-12%" width="136%" height="130%">
+      <feGaussianBlur stdDeviation="20"/>
+    </filter>
+    <filter id="featureShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+  </defs>
+
+  <!-- Very soft drop shadow of the white half -->
+  <path d="M 606 88 L 740 88 C 862 88 940 164 940 284 L 940 760 C 940 880 862 956 740 956 L 616 956 C 568 956 548 926 538 868 C 525 788 519 696 518 602 C 518 594 512 590 504 590 L 454 590 C 422 590 411 574 416 542 C 430 424 454 294 494 176 C 514 118 548 88 606 88 Z" fill="#003a8c" fill-opacity="0.32" filter="url(#faceShadow)"/>
+
+  <!-- White half of the face -->
+  <path d="M 608 78 L 742 78 C 864 78 942 154 942 274 L 942 750 C 942 870 864 946 742 946 L 618 946 C 570 946 550 916 540 858 C 527 778 521 686 520 592 C 520 584 514 580 506 580 L 456 580 C 424 580 413 564 418 532 C 432 414 456 284 496 166 C 516 108 550 78 608 78 Z" fill="url(#faceGrad)"/>
+
+  <!-- Subtle soft shadows under eyes and smile -->
+  <g opacity="0.14" filter="url(#featureShadow)">
+    <rect x="270" y="324" width="38" height="96" rx="19" ry="19" fill="#00306b"/>
+    <rect x="686" y="324" width="38" height="96" rx="19" ry="19" fill="#00306b"/>
+    <path d="M 222 685 C 340 817 660 817 778 685" fill="none" stroke="#00306b" stroke-width="36" stroke-linecap="round"/>
+  </g>
+
+  <!-- Small upright eyes and smile -->
+  <rect x="270" y="321" width="38" height="96" rx="19" ry="19" fill="#04080d"/>
+  <rect x="686" y="321" width="38" height="96" rx="19" ry="19" fill="#04080d"/>
+  <path d="M 222 682 C 340 814 660 814 778 682" fill="none" stroke="#04080d" stroke-width="36" stroke-linecap="round"/>
+</svg>
