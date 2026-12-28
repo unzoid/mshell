@@ -1,17 +1,36 @@
 # Glass Shell
 
-Windows 11 menu bar prototype for the primary display. Keep your normal Windows scale. The default 33 pt bar is 41 pixels at 125% and 66 pixels at 200%.
+Windows 11 menu bar and Dock prototype for the primary display. Keep your normal Windows scale. The default 33 pt bar is 41 pixels at 125% and 66 pixels at 200%.
 
 ## Try the portable build
 
 Extract the full folder. Preview and the desktop bar can run independently.
 
 - **Preview.cmd** opens a movable, minimizable window called **Glass Shell Preview**. Its wallpaper, bar and panels share a single window. Close it with the title bar or Alt+F4, even while a panel is opening. A second launch restores the existing Preview. The sliders, mute and radio switches operate on sample data. Links to applications and Windows settings, Task View and Cast still open the real thing.
-- **Start.cmd** places the bar across your primary display. Explorer reserves space above maximized windows until you quit. Opening a menu leaves the work area unchanged.
+- **Start.cmd** places the bar and the Dock on your primary display. Explorer reserves space for both beside maximized windows until you quit. The Windows taskbar is hidden for that time. Opening a menu leaves the work area unchanged.
 
 Click a title and move across the bar to switch menus. Press and drag to select, or use the arrow keys and Enter. Click elsewhere or press Escape to dismiss. With the bar focused, Escape again quits. You can also choose **Quit Glass Shell** from the Apple menu.
 
-**View** lets you switch bar height and toggle clock seconds for this session. The clock uses Windows local time. Launching the bar leaves existing device settings alone. The program does not install a startup entry or replace Explorer.
+**View** lets you switch bar height and toggle clock seconds for this session. The clock uses Windows local time. Launching the bar leaves existing device settings alone. The program does not install a startup entry for itself or replace Explorer.
+
+## Dock
+
+The Dock follows macOS 27 in the Dark appearance. It shows the Finder, the apps you keep, what else runs, the line, minimized windows and the Trash. The first time it starts with the pins of the Windows taskbar.
+
+- Click an app to open it or bring it forward. An app that starts hops until its first window appears. Middle-click opens another window. Ctrl+click shows the app in File Explorer.
+- Right-click an app, or hold the button on it, for its menu: its windows, **Keep in Dock**, **Open at Login**, **Show in Finder**, **Hide** and **Quit**. With Alt held down Quit becomes **Force Quit**.
+- Drag icons to sort them. An icon that is pulled out of the Dock is no longer kept there.
+- Minimized windows fly into the Dock and show a live picture of themselves with the icon of their app. Click one to get it back.
+- Drop files on an app to open them with it, or on the Trash to delete them. **Empty Trash** asks first.
+- Drag the line up or down to resize the Dock. Right-click it for hiding, magnification, the Genie or Scale effect, the Windows taskbar and the look of icons.
+
+**Icon Style** offers Default, Dark, Clear and Tinted. **Tint Color** appears while Tinted is chosen. Windows icons have no layers, so `crates/icon-looks` finds the plate and the sign in the finished picture and lights them again. Some icons come out simpler than their macOS counterparts. The gloss and tint math starts from [IconKit](https://github.com/jhao941/IconKit). Its MIT license is in `crates/icon-looks/IconKit-LICENSE.txt` and in `notices/IconKit.txt` of the portable folder.
+
+Settings are in `%LOCALAPPDATA%\Glass Shell\dock.json`. `tint` takes any color as `#rrggbb`, and `magnified_size` goes up to 128.
+
+The Dock hides while an app fills the screen, such as a game or a film. The Genie stays off while VALORANT runs. Nothing is injected into other programs. For its own animation the Dock turns off the minimize animation of Windows for open windows. A second small process waits for the end of the first one, and gives the taskbar and those animations back even after a crash.
+
+Sizes, corners, magnification and durations use the formulas of the Dock on a MacBook. The glass is fitted to 2× screenshots. How long hiding takes was not measured, and 300 ms is a guess. The Dock is always at the bottom of the primary display. Windows of programs that run as administrator can't be moved by it.
 
 ## Spotlight
 
@@ -80,7 +99,7 @@ Timing follows the MacBook recordings. Control Center fades in over 300 ms and o
 - Below 200% scaling the lens renders at twice the display density with the MacBook's half-point rim, then averages down. The rim is therefore antialiased instead of a full pixel wide.
 - The bar itself is transparent. Windows Composition chooses light or dark lettering from the nearby backdrop. Text and icons use coverage masks. Vector artwork and dynamic text are rasterized with four samples per axis and resolved at the actual display scale.
 
-Finder-style menus contain fixed Windows shortcuts. They do not yet follow the foreground application. Force Quit opens Task Manager. Sleep, Restart and Shut Down are disabled. The bar symbols are static, including the charging and Wi-Fi icons. Network information is live inside the panels. This build has no Dock or system-wide window decorations.
+Finder-style menus contain fixed Windows shortcuts. They do not yet follow the foreground application. Force Quit opens Task Manager. Sleep, Restart and Shut Down are disabled. The bar symbols are static, including the charging and Wi-Fi icons. Network information is live inside the panels. This build has no system-wide window decorations.
 
 ## MacBook measurements
 
@@ -96,7 +115,8 @@ The personal build uses two local grayscale masks under `references/local`, next
 | `.\glass-shell.exe --demo --spotlight` | Opens the Spotlight preview. |
 | `.\glass-shell.exe --reserve` | Reserves the desktop strip. |
 | `.\glass-shell.exe --reserve --compact` | Uses a 24 pt strip. The default is `--macbook`. |
-| `.\glass-shell.exe` | Overlays the bar without reserving space. It may cover window controls. |
+| `.\glass-shell.exe` | Overlays the bar and the Dock without reserving space. They may cover window controls. |
+| `.\glass-shell.exe --no-dock` | Leaves the Dock out. It works with `--reserve` as well. |
 | `.\glass-shell.exe --verify` | Opens a short visible test using a second window. Keep the pointer outside the test area. |
 | `.\glass-shell.exe --render` | Writes synthetic Windows renders, bar crops and coverage masks under `captures`. |
 | `.\glass-shell.exe --compare reference.png candidate.png` | Compares equal-sized PNGs and writes `captures/difference.png`. |
@@ -114,7 +134,7 @@ cargo build --release --locked
 .\target\release\glass-shell.exe --render
 ```
 
-Close existing previews before running the full tests. The GPU test needs D3D11. It checks rendered lens displacement over a stripe, slider corner profiles, tile masks, highlights and menu shadow falloff. The device test only reads status. The switch test flips dark mode, Do Not Disturb, night light, taskbar hiding and Nearby Sharing for a moment and restores each one. The Preview integration test opens and closes panels repeatedly and closes the window during an entrance. The live check samples known pixels on our test windows and exercises the input regions, keyboard, simulated switches and sliders, edit mode, panel expansion and its frame rate, sound output choice, dismissal and both material responses.
+Close existing previews before running the full tests. The GPU test needs D3D11. It checks rendered lens displacement over a stripe, slider corner profiles, tile masks, highlights and menu shadow falloff. The device test only reads status. The switch test flips dark mode, Do Not Disturb, night light, taskbar hiding and Nearby Sharing for a moment and restores each one. The Preview integration test opens and closes panels repeatedly and closes the window during an entrance. `a_hand_works_the_dock` runs the whole app on a hidden desktop and clicks, drags and minimizes there. `poses` shows the Dock on your desktop for five seconds. The `film_dock` tests need `GLASS_DOCK_FILM`, a folder with pictures. The live check samples known pixels on our test windows and exercises the input regions, keyboard, simulated switches and sliders, edit mode, panel expansion and its frame rate, sound output choice, dismissal and both material responses.
 
 For the private 2× calibration assets, run these checks after rendering.
 

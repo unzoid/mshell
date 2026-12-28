@@ -58,7 +58,7 @@ pub enum Told {
 #[derive(Clone, Debug)]
 enum Row {
     Line,
-    Item(MenuItem),
+    Item(Box<MenuItem>),
 }
 
 impl Row {
@@ -85,11 +85,12 @@ impl Level {
             if !rows.is_empty() {
                 rows.push(Row::Line);
             }
-            rows.extend(section.items.iter().cloned().map(Row::Item));
+            let items = section.items.iter().cloned();
+            rows.extend(items.map(|own| Row::Item(Box::new(own))));
         }
         let items = || {
             rows.iter().filter_map(|own| match own {
-                Row::Item(item) => Some(item),
+                Row::Item(item) => Some(&**item),
                 Row::Line => None,
             })
         };

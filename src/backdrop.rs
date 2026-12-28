@@ -60,9 +60,10 @@ struct CaptureTarget {
 /// Tells two pictures apart by some of their rows.
 fn sum(bytes: &[u8], stride: usize) -> u64 {
     let rows = bytes.chunks(stride).step_by(5);
-    rows.flat_map(|row| row.as_chunks::<8>().0).fold(7, |all, own| {
-        (all.rotate_left(5) ^ u64::from_le_bytes(*own)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-    })
+    rows.flat_map(|row| row.as_chunks::<8>().0)
+        .fold(7, |all, own| {
+            (all.rotate_left(5) ^ u64::from_le_bytes(*own)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        })
 }
 
 thread_local! {
@@ -143,9 +144,8 @@ unsafe extern "system" fn receive_bgra(
             target.ok = false;
             return false.into();
         }
-        let all = unsafe {
-            std::slice::from_raw_parts(source.cast::<u8>(), stride * src_h as usize)
-        };
+        let all =
+            unsafe { std::slice::from_raw_parts(source.cast::<u8>(), stride * src_h as usize) };
         target.sum = sum(all, stride);
         target.stale = target.before == Some(target.sum);
         if target.stale {
@@ -991,8 +991,15 @@ mod tests {
                 let all = parts(rect, WIDE, bottom);
                 let area: i32 = all.iter().map(|own| own.2 * own.3).sum();
                 assert_eq!(area, (w * h) as i32);
-                assert!(all.iter().all(|own| own.0 >= 0 && own.1 >= 0 && own.2 > 0 && own.3 > 0));
-                let edge = if bottom { all[0].1 + all[0].3 } else { all[0].1 };
+                assert!(
+                    all.iter()
+                        .all(|own| own.0 >= 0 && own.1 >= 0 && own.2 > 0 && own.3 > 0)
+                );
+                let edge = if bottom {
+                    all[0].1 + all[0].3
+                } else {
+                    all[0].1
+                };
                 assert_eq!(edge, if bottom { h as i32 } else { 0 });
             }
         }
@@ -1002,8 +1009,18 @@ mod tests {
     #[test]
     fn a_new_place_is_only_shown_once_all_of_it_was_read() {
         let (a, b) = (
-            CaptureRect { x: 0, y: 0, w: 700, h: 900 },
-            CaptureRect { x: 0, y: 0, w: 700, h: 950 },
+            CaptureRect {
+                x: 0,
+                y: 0,
+                w: 700,
+                h: 900,
+            },
+            CaptureRect {
+                x: 0,
+                y: 0,
+                w: 700,
+                h: 950,
+            },
         );
         let mut pass = Pass::default();
         // Somebody waits for the first part, and the rest follows.
@@ -1026,16 +1043,42 @@ mod tests {
     fn what_two_places_have_in_common_stays() {
         let feed = BackdropFeed::new();
         let mut front = feed.front.lock().unwrap();
-        assert!(front.go_to(CaptureRect { x: 10, y: 10, w: 3, h: 2 }));
+        assert!(front.go_to(CaptureRect {
+            x: 10,
+            y: 10,
+            w: 3,
+            h: 2
+        }));
         for (at, own) in front.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *own = [at as u8 + 1; 4];
         }
-        assert!(!front.go_to(CaptureRect { x: 10, y: 10, w: 3, h: 2 }));
-        assert!(front.go_to(CaptureRect { x: 9, y: 11, w: 3, h: 2 }));
-        let all: Vec<_> = front.data.as_chunks::<4>().0.iter().map(|own| own[0]).collect();
+        assert!(!front.go_to(CaptureRect {
+            x: 10,
+            y: 10,
+            w: 3,
+            h: 2
+        }));
+        assert!(front.go_to(CaptureRect {
+            x: 9,
+            y: 11,
+            w: 3,
+            h: 2
+        }));
+        let all: Vec<_> = front
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|own| own[0])
+            .collect();
         assert_eq!(all, [0, 4, 5, 0, 0, 0]);
         // Far away there is nothing in common.
-        front.go_to(CaptureRect { x: 900, y: 11, w: 2, h: 2 });
+        front.go_to(CaptureRect {
+            x: 900,
+            y: 11,
+            w: 2,
+            h: 2,
+        });
         assert!(front.data.iter().all(|own| *own == 0));
     }
 
@@ -1085,7 +1128,12 @@ mod tests {
             })
         };
         const ALL: (i32, i32, i32, i32) = (0, 0, 1024, 512);
-        let rect = CaptureRect { x: 10, y: 20, w: 4, h: 3 };
+        let rect = CaptureRect {
+            x: 10,
+            y: 20,
+            w: 4,
+            h: 3,
+        };
 
         // First frame: fills the buffer, alpha is made opaque.
         assert_eq!(write(&mut src, rect, ALL, (0, 0), (4, 3)), (true, true));
@@ -1113,7 +1161,12 @@ mod tests {
 
         // A smaller part replaces the buffer with one of exactly its size.
         let mut small = vec![7u8; 2 * 2 * 4];
-        let part = CaptureRect { x: 0, y: 0, w: 2, h: 2 };
+        let part = CaptureRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+        };
         assert_eq!(write(&mut small, part, ALL, (0, 0), (2, 2)), (true, true));
         {
             let front = feed.front.lock().unwrap();
@@ -1135,10 +1188,20 @@ mod tests {
 
         // A large part comes in tiles, which leave the others alone.
         let mut tile = vec![9u8; 2 * 3 * 4];
-        assert_eq!(write(&mut tile, rect, (2, 0, 2, 3), (0, 0), (2, 3)), (true, true));
+        assert_eq!(
+            write(&mut tile, rect, (2, 0, 2, 3), (0, 0), (2, 3)),
+            (true, true)
+        );
         let front = feed.front.lock().unwrap();
         for row in front.data.as_chunks::<16>().0 {
-            assert_eq!(row[4..8], if row[0] == 1 { [1, 2, 3, 255] } else { [5, 6, 7, 255] });
+            assert_eq!(
+                row[4..8],
+                if row[0] == 1 {
+                    [1, 2, 3, 255]
+                } else {
+                    [5, 6, 7, 255]
+                }
+            );
             assert_eq!(row[8..], [9, 9, 9, 255, 9, 9, 9, 255]);
         }
     }
@@ -1156,10 +1219,7 @@ mod tests {
             GetProcessMemoryInfo(GetCurrentProcess(), &mut own, size).unwrap();
             own.PagefileUsage / (1 << 20)
         };
-        let feeds = [
-            Arc::new(BackdropFeed::new()),
-            Arc::new(BackdropFeed::new()),
-        ];
+        let feeds = [Arc::new(BackdropFeed::new()), Arc::new(BackdropFeed::new())];
         let mut mag = MagState::new().unwrap();
         let mut open = |turn: u32| {
             for (strip, w, h) in [(true, 1200, 118), (false, 500 + turn % 5 * 40, 700)] {

@@ -186,8 +186,10 @@ mod tests {
 
     #[test]
     fn every_row_does_something() {
-        let mut settings = Settings::default();
-        settings.icons = Icons::Tinted;
+        let settings = Settings {
+            icons: Icons::Tinted,
+            ..Settings::default()
+        };
         let mut seen = 0;
         for menu in [of_dock(&settings), of_window(), of_trash(true)] {
             for item in menu.sections.iter().flat_map(|own| &own.items) {

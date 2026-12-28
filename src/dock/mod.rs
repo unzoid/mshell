@@ -249,8 +249,8 @@ enum Hand {
         from: (i32, i32),
     },
     Carries {
-        app: App,
-        window: Carried,
+        app: Box<App>,
+        window: Box<Carried>,
         /// From the pointer to the middle of the icon.
         grab: (i32, i32),
     },
@@ -1261,8 +1261,8 @@ impl Dock {
             let _ = KillTimer(Some(self.input), HOLDS);
         }
         self.hand = Hand::Carries {
-            app: item.app,
-            window,
+            app: Box::new(item.app),
+            window: Box::new(window),
             grab: (x - from.0, y - from.1),
         };
         let key = key.clone();
@@ -1283,7 +1283,7 @@ impl Dock {
         };
         let (x, y) = (x + grab.0, y + grab.1);
         window.follow(x, y);
-        let app = app.clone();
+        let app = App::clone(app);
         let up = f64::from(self.screen.floor - y) / self.screen.scale;
         let inside = up < self.metrics.high() + view::BELOW + self.metrics.tile * 0.6;
         let along = self.along(x);

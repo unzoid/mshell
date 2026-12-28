@@ -40,8 +40,8 @@ use uiui_render::{
 use windows::{
     Win32::{
         Foundation::HWND,
-        Graphics::Gdi::{InvalidateRect, UpdateWindow},
         Graphics::Direct3D11::ID3D11Device,
+        Graphics::Gdi::{InvalidateRect, UpdateWindow},
         UI::WindowsAndMessaging::{
             FindWindowW, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW,
             HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,

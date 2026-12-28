@@ -182,8 +182,10 @@ pub struct DockView {
     carried: Option<Key>,
     laid: Row,
     /// Hears where everything is, with every frame.
-    pub hears: Option<Rc<dyn Fn(&Laid)>>,
+    pub hears: Option<Hears>,
 }
+
+type Hears = Rc<dyn Fn(&Laid)>;
 
 impl DockView {
     pub fn new(below: Option<Rc<StageBelow>>, metrics: Metrics, scale: f64) -> Self {
