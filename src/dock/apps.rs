@@ -1,6 +1,35 @@
 //! What the Dock knows of apps: which ones run, their windows, those the user keeps, and the bin.
 //! Everything that asks Windows or the disk happens on a thread of its own.
+//!
+//! The UI holds a [`Watcher`] made with its window and a message of its choice, and calls
+//! [`Watcher::take`] when that message arrives. [`pinned`] lists the taskbar pins. The free
+//! functions act on apps, windows and the bin: each returns at once and works on a thread.
 use std::path::PathBuf;
+
+mod actions;
+mod count;
+mod favorites;
+mod identity;
+mod pinned;
+mod shortcut;
+mod watcher;
+mod win;
+
+#[cfg(test)]
+mod tests;
+
+// Nothing in the binary calls these yet; the Dock UI will.
+#[allow(unused_imports)]
+pub use actions::{
+    bin_files, bring_forward, empty_bin, force_quit, hide, open, open_bin, open_new_window,
+    open_with, quit, reveal, show,
+};
+#[allow(unused_imports)]
+pub use count::count;
+#[allow(unused_imports)]
+pub use pinned::{opens_at_login, pinned, set_opens_at_login};
+#[allow(unused_imports)]
+pub use watcher::Watcher;
 
 /// The same app always has the same key: its app user model id, or else the path of its program,
 /// in lower case.
