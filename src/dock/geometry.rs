@@ -74,7 +74,11 @@ impl Metrics {
             own.tile = (own.tile - 1.).floor();
         }
         Self {
-            large: if self.large > self.tile { self.large } else { own.tile },
+            large: if self.large > self.tile {
+                self.large
+            } else {
+                own.tile
+            },
             ..own
         }
     }
@@ -209,7 +213,10 @@ mod tests {
             let lens = Some(Lens { at, strength: 1. });
             let row = row(&widths, MAGNIFIES, lens);
             let rest = super::row(&widths, MAGNIFIES, None);
-            assert_eq!(row.at(at, &widths, MAGNIFIES), rest.at(at, &widths, MAGNIFIES));
+            assert_eq!(
+                row.at(at, &widths, MAGNIFIES),
+                rest.at(at, &widths, MAGNIFIES)
+            );
             let mut pairs = row.places.windows(2);
             assert!(pairs.all(|pair| pair[0].middle < pair[1].middle));
         }

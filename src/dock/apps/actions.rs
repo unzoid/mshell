@@ -69,6 +69,15 @@ pub fn show(hwnd: isize) {
     spawn("dock-show", move || activate(hwnd));
 }
 
+/// Restores all of these windows. The first one gets the focus.
+pub fn show_all(windows: Vec<isize>) {
+    spawn("dock-show-all", move || {
+        for hwnd in windows.into_iter().rev() {
+            activate(hwnd);
+        }
+    });
+}
+
 /// Minimises every window of the app.
 pub fn hide(running: &Running) {
     let windows: Vec<isize> = running.windows.iter().map(|w| w.hwnd).collect();

@@ -12,7 +12,8 @@ use super::{
 };
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    TestAppContext, TestBackgroundExecutorExt as _, VisualTestContext, Window, div, point, px, size,
+    TestAppContext, TestBackgroundExecutorExt as _, VisualTestContext, Window, div, point, px,
+    size,
 };
 use icon_looks::{Icon, Look, Shade};
 use std::{
@@ -135,12 +136,17 @@ impl Film {
             dock.point(Some(middle), now);
         });
         let up = view::BELOW + self.metrics.high() + view::TIP;
-        self.menu.clone().update_in(&mut self.cx, |own, window, cx| {
-            let room = window.viewport_size();
-            let tip = point(room.width / 2. + px(middle as f32), room.height - px(up as f32));
-            own.present(&menu, tip, window);
-            cx.notify();
-        });
+        self.menu
+            .clone()
+            .update_in(&mut self.cx, |own, window, cx| {
+                let room = window.viewport_size();
+                let tip = point(
+                    room.width / 2. + px(middle as f32),
+                    room.height - px(up as f32),
+                );
+                own.present(&menu, tip, window);
+                cx.notify();
+            });
         self.cx.run_until_parked_with_frame();
     }
 
@@ -296,7 +302,13 @@ fn film_dock_looks() {
 #[ignore = "requires a headless D3D11 renderer and GLASS_DOCK_FILM"]
 fn film_dock_magnifies() {
     let picture = Pixmap::load_png(folder().join("grounds/blue.png")).unwrap();
-    let mut film = Film::new(&picture, Metrics { tile: 56., large: 112. });
+    let mut film = Film::new(
+        &picture,
+        Metrics {
+            tile: 56.,
+            large: 112.,
+        },
+    );
     let sample = film.sample(Look::Default);
     film.set(|dock, now| dock.show(sample, now));
     film.set(|dock, now| {

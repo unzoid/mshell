@@ -76,7 +76,9 @@ pub enum Key {
 #[derive(Clone)]
 pub enum Kind {
     /// Its art is a rounded square, or else a picture with an outline of its own.
-    App { squared: bool },
+    App {
+        squared: bool,
+    },
     Line,
     /// A window that was minimised, how wide and high it was, and the icon of its app. Nothing of
     /// it is there while it still is on its way.
@@ -370,15 +372,9 @@ impl DockView {
         }
     }
 
-    /// The ends of the glass, from the middle of the Dock.
-    pub fn ends(&self) -> (f64, f64) {
-        (self.laid.left, self.laid.right)
-    }
-
     /// Lets go of what has left, and returns whether something is still on its way.
     fn step(&mut self, now: Instant) -> bool {
-        let mut moves =
-            self.lens.moves(now) || self.label.seen.moves(now) || self.away.moves(now);
+        let mut moves = self.lens.moves(now) || self.label.seen.moves(now) || self.away.moves(now);
         self.tiles.retain_mut(|own| {
             if own.lands.is_some_and(|lands| now >= lands) {
                 (own.hops, own.lands) = (None, None);
@@ -481,7 +477,12 @@ impl DockView {
             material,
             self.scale,
         );
-        let text = rect(place.min_x() + LABEL_PAD, place.min_y(), label.wide, LABEL_HIGH);
+        let text = rect(
+            place.min_x() + LABEL_PAD,
+            place.min_y(),
+            label.wide,
+            LABEL_HIGH,
+        );
         label.text.set_frame(text);
     }
 }
@@ -548,12 +549,7 @@ impl Tile {
     }
 
     /// Returns where the picture of a window is, if it is one.
-    fn lay(
-        &mut self,
-        at: geometry::Place,
-        pressed: bool,
-        on: &On,
-    ) -> Option<(isize, Rect, f64)> {
+    fn lay(&mut self, at: geometry::Place, pressed: bool, on: &On) -> Option<(isize, Rect, f64)> {
         let (metrics, platter, now) = (on.metrics, on.platter, on.now);
         let x = on.middle + at.middle + self.slide.value(now);
         let layers = &mut self.layers;
@@ -629,9 +625,12 @@ impl Tile {
             // It has the lower right corner of the square that the window was fitted into.
             let small = metrics.part(19.5) * part;
             let corner = metrics.part(29.) * part;
-            layers
-                .badge
-                .set_frame(rect(x + corner - small, middle + corner - small, small, small));
+            layers.badge.set_frame(rect(
+                x + corner - small,
+                middle + corner - small,
+                small,
+                small,
+            ));
             if let Some(badge) = badge {
                 layers.badge.set_contents(Contents::Image {
                     data: badge.small.clone(),
@@ -655,7 +654,9 @@ impl Tile {
         layers.dot.set_opacity(shown);
         glass::lightens(&layers.dot, 124.);
         layers.dot.set_corner_radius(dot / 2.);
-        layers.dot.set_frame(rect(x - dot / 2., y - dot / 2., dot, dot));
+        layers
+            .dot
+            .set_frame(rect(x - dot / 2., y - dot / 2., dot, dot));
         window
     }
 }

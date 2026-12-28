@@ -117,7 +117,11 @@ fn vector(source: &str, onto: &mut Pixmap) {
     let tree = usvg::Tree::from_str(source, &Default::default(), &Default::default());
     let tree = tree.expect("a bundled picture");
     let scale = onto.width() as f32 / tree.size().width();
-    resvg::render(&tree, Transform::from_scale(scale, scale), &mut onto.as_mut());
+    resvg::render(
+        &tree,
+        Transform::from_scale(scale, scale),
+        &mut onto.as_mut(),
+    );
 }
 
 fn trash(full: bool, look: Look, side: u32) -> Pixmap {

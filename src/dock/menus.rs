@@ -87,7 +87,11 @@ fn below(title: &'static str, rows: impl IntoIterator<Item = MenuItem>) -> MenuI
 /// `force` is while the Alt key is down.
 pub fn of_app(item: &Item, login: bool, force: bool) -> Menu {
     let windows = item.windows().iter().map(|own| {
-        let title = if own.title.is_empty() { &item.app.name } else { &own.title };
+        let title = if own.title.is_empty() {
+            &item.app.name
+        } else {
+            &own.title
+        };
         row(Act::Show(own.hwnd), title)
     });
     let menu = Menu::new().section(MenuSection::new(windows));
@@ -168,7 +172,11 @@ pub fn of_dock(own: &Settings) -> Menu {
         .section(MenuSection::new(icons))
         .section(MenuSection::new([row(
             Act::Taskbar,
-            if own.replaces { "Show Windows Taskbar" } else { "Hide Windows Taskbar" },
+            if own.replaces {
+                "Show Windows Taskbar"
+            } else {
+                "Hide Windows Taskbar"
+            },
         )]))
 }
 

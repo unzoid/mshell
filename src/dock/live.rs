@@ -5,6 +5,7 @@ use std::{path::Path, process::Command, sync::Mutex, thread};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, WAIT_OBJECT_0},
+        Graphics::Gdi::HBRUSH,
         System::Threading::{
             CreateProcessW, GetExitCodeProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
             STARTUPINFOW, TerminateProcess, WaitForSingleObject,
@@ -194,6 +195,23 @@ fn drive() {
         !IsWindowVisible(dock.menu.hwnd).as_bool()
     });
 
+    // Windows that are hidden aren't on the shelf, and come back together.
+    let to = place(&key);
+    mouse(WM_RBUTTONDOWN, to);
+    mouse(WM_RBUTTONUP, to);
+    click(in_menu("Hide"));
+    until("both are hidden", || {
+        (is_minimised(one) && is_minimised(two)).then_some(())
+    });
+    wait("the hidden one isn't on the shelf", |dock| {
+        dock.shelf.0.len() == 1 && dock.tucked.len() == 1
+    });
+    click(place(&key));
+    until("the hidden one is back", || {
+        (is_minimised(one) != is_minimised(two)).then_some(())
+    });
+    wait("nothing is hidden", |dock| dock.tucked.is_empty());
+
     // Another click outside only closes it.
     mouse(WM_RBUTTONDOWN, place(&Key::Trash));
     mouse(WM_RBUTTONUP, place(&Key::Trash));
@@ -279,15 +297,18 @@ fn two_windows() {
             lpfnWndProc: Some(act),
             hInstance: instance,
             lpszClassName: w!("GlassShell.TestWindow"),
+            hbrBackground: HBRUSH(6 as _),
             ..Default::default()
         };
         assert_ne!(RegisterClassW(&class), 0);
         for (title, x) in [(w!("One"), 100), (w!("Two"), 700)] {
-            let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+            let style = WS_OVERLAPPEDWINDOW;
             let (kind, own) = (class.lpszClassName, Some(instance));
             let none = WINDOW_EX_STYLE(0);
-            CreateWindowExW(none, kind, title, style, x, 100, 500, 400, None, None, own, None)
-                .unwrap();
+            let own = CreateWindowExW(
+                none, kind, title, style, x, 500, 500, 400, None, None, own, None,
+            );
+            let _ = ShowWindow(own.unwrap(), SW_SHOWNOACTIVATE);
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -296,11 +317,64 @@ fn two_windows() {
     }
 }
 
+/// For somebody who looks: a name, a menu, a window that goes into the Dock, and the other looks.
+fn pose() {
+    wait("the Dock is shown", |dock| dock.shown);
+    let windows = Command::new(std::env::current_exe().unwrap())
+        .args(["dock::live::two_windows", "--exact", "--ignored"])
+        .spawn();
+    let _windows = Other(windows.unwrap());
+    let one = until("its app is in the Dock", || {
+        with(|dock| {
+            let mut all = dock.items.iter().flat_map(Item::windows);
+            let one = all.find(|own| own.title == "One")?.hwnd;
+            dock.frames.contains_key(&one).then_some(one)
+        })
+    });
+    thread::sleep(Duration::from_millis(600));
+    let say = |what: &str| println!("{what}");
+    say("name");
+    let key = with(|dock| dock.items[1].key());
+    mouse(WM_MOUSEMOVE, place(&key));
+    thread::sleep(Duration::from_millis(500));
+    say("menu");
+    mouse(WM_RBUTTONDOWN, place(&key));
+    mouse(WM_RBUTTONUP, place(&key));
+    mouse(WM_MOUSEMOVE, in_menu("Options"));
+    thread::sleep(Duration::from_millis(700));
+    click((10, 300));
+    thread::sleep(Duration::from_millis(400));
+    say("genie");
+    unsafe {
+        let _ = ShowWindowAsync(HWND(one as *mut _), SW_MINIMIZE);
+    }
+    thread::sleep(Duration::from_millis(1100));
+    for icons in [Icons::Tinted, Icons::Clear] {
+        say("look");
+        with(|dock| {
+            dock.settings.icons = icons;
+            dock.refresh();
+        });
+        thread::sleep(Duration::from_millis(700));
+    }
+    say("end");
+}
+
+#[test]
+#[ignore = "shows the Dock on the desktop for some seconds"]
+fn poses() {
+    work(pose);
+}
+
 #[test]
 #[ignore = "for the test below"]
 fn child() {
-    let driver = thread::spawn(|| {
-        let done = std::panic::catch_unwind(drive);
+    work(drive);
+}
+
+fn work(act: fn()) {
+    let driver = thread::spawn(move || {
+        let done = std::panic::catch_unwind(act);
         unsafe {
             let bar = FindWindowW(w!("GlassShell.Bar"), None).unwrap();
             PostMessageW(Some(bar), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
@@ -329,7 +403,9 @@ fn a_hand_works_the_dock() {
         "apps": [app("notepad"), app("mspaint"), app("charmap")],
     });
     std::fs::write(own.join("dock.json"), settings.to_string()).unwrap();
-    let log = std::env::current_dir().unwrap().join("target/dock-live.txt");
+    let log = std::env::current_dir()
+        .unwrap()
+        .join("target/dock-live.txt");
     let command = format!(
         r#"cmd /c ""{}" dock::live::child --exact --ignored --nocapture > "{}" 2>&1""#,
         std::env::current_exe().unwrap().display(),
@@ -351,7 +427,16 @@ fn a_hand_works_the_dock() {
         let line = Some(PWSTR(command.as_mut_ptr()));
         let how = PROCESS_CREATION_FLAGS(0x0800_0000);
         CreateProcessW(
-            None, line, None, None, false, how, None, None, &start, &mut process,
+            None,
+            line,
+            None,
+            None,
+            false,
+            how,
+            None,
+            None,
+            &start,
+            &mut process,
         )
         .unwrap();
         if WaitForSingleObject(process.hProcess, 90_000) == WAIT_OBJECT_0 {

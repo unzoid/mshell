@@ -3,6 +3,7 @@
 mod air;
 pub mod apps;
 mod carried;
+mod drops;
 mod geometry;
 mod glass;
 mod icons;
@@ -23,15 +24,17 @@ mod live;
 use crate::{
     appbar::{self, Edge, Reservation},
     backdrop::{BackdropEngine, CaptureRect},
+    guard::Guard,
     overlay::{self, FrameSource, Overlay},
     spotlight::win_ops,
     taskbar,
 };
 use air::{Air, Flight};
 use anyhow::{Result, ensure};
-use apps::{App, AppKey, Running, Snapshot, Watcher};
 pub use apps::process_exe;
+use apps::{App, AppKey, Running, Snapshot, Watcher};
 use carried::Carried;
+use drops::Mat;
 use geometry::Metrics;
 use gpui::{AppContext as _, AsyncApp, point as at, px};
 use icons::{Loader, Style, Subject};
@@ -99,6 +102,8 @@ const CHOOSES: Duration = Duration::from_millis(280);
 const WAITS: Duration = Duration::from_millis(150);
 /// Some apps never show a window. Those hop no longer than this.
 const HOPS: Duration = Duration::from_secs(20);
+/// An app that wants to be looked at hops for one round.
+const CALLING: Duration = Duration::from_millis(1900);
 /// The first frame waits so long for icons.
 const PATIENCE: Duration = Duration::from_millis(1500);
 
@@ -185,6 +190,15 @@ pub(crate) fn backdrop_changed() {
     });
 }
 
+/// Files are dragged over the Dock. Gives whether something there takes them.
+fn dragged(told: drops::Told) -> bool {
+    DOCK.with(|cell| {
+        let mut own = cell.try_borrow_mut().ok()?;
+        Some(own.as_mut()?.dragged(told))
+    })
+    .unwrap_or_default()
+}
+
 unsafe extern "system" fn heard(
     _: HWINEVENTHOOK,
     event: u32,
@@ -207,7 +221,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_ERASEBKGND => return LRESULT(1),
         appbar::NOTIFY if w.0 as u32 == ABN_POSCHANGED => post(hwnd.0 as isize, PLACES, 0, 0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => post(hwnd.0 as isize, PLACES, 0, 0),
-        WM_APP.. | WM_TIMER | WM_HOTKEY | WM_MOUSELEAVE | WM_SETCURSOR | WM_CAPTURECHANGED
+        WM_APP..
+        | WM_TIMER
+        | WM_HOTKEY
+        | WM_MOUSELEAVE
+        | WM_SETCURSOR
+        | WM_CAPTURECHANGED
         | WM_MOUSEFIRST..=WM_MOUSELAST => {
             let done = DOCK.with(|cell| {
                 let mut own = cell.try_borrow_mut().ok()?;
@@ -278,9 +297,12 @@ struct Dock {
     snapshot: Snapshot,
     items: Vec<Item>,
     shelf: Shelf,
+    /// Windows of apps that are hidden, which are minimised but not in the Dock.
+    tucked: HashSet<isize>,
     /// Apps that were started here and have no window yet.
     starts: Vec<(App, Instant)>,
-    calls: HashSet<Key>,
+    /// Apps that want to be looked at, and since when.
+    calls: HashMap<Key, Instant>,
     icons: HashMap<Subject, Known>,
     /// Where windows were when they were last seen.
     frames: HashMap<isize, RECT>,
@@ -294,8 +316,11 @@ struct Dock {
     reserve: bool,
     reservation: Option<Reservation>,
     taskbar: Option<taskbar::Hidden>,
+    /// Without it nothing of Windows is changed. It goes last.
+    guard: Option<Guard>,
     bar: (HWND, u32),
     hooks: Vec<HWINEVENTHOOK>,
+    mat: Option<Mat>,
 }
 
 impl Dock {
@@ -367,12 +392,13 @@ impl Dock {
             loader: Loader::new(move || post(id, DRAWN, 0, 0)),
             metrics: settings.metrics(),
             settings,
-            screen: Screen::main(),
+            screen: Screen::main(None),
             snapshot: Snapshot::default(),
             items: Vec::new(),
             shelf: Shelf::default(),
+            tucked: HashSet::new(),
             starts: Vec::new(),
-            calls: HashSet::new(),
+            calls: HashMap::new(),
             icons: HashMap::new(),
             frames: HashMap::new(),
             prepared: HashSet::new(),
@@ -384,11 +410,17 @@ impl Dock {
             reserve: config.reserve,
             reservation: None,
             taskbar: None,
+            guard: Guard::new()
+                .inspect_err(|error| eprintln!("Windows keeps its taskbar and animations: {error}"))
+                .ok(),
             bar: config.bar,
             hooks: vec![
                 hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
                 hook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             ],
+            mat: Mat::new(input, dragged)
+                .inspect_err(|error| eprintln!("The Dock takes no files: {error}"))
+                .ok(),
         };
         own.replace_taskbar();
         own.settle();
@@ -473,7 +505,12 @@ impl Dock {
         let air = self.air.clone();
         let known = &mut self.frames;
         let mut alive = HashSet::new();
-        for own in self.snapshot.running.iter_mut().flat_map(|own| &mut own.windows) {
+        for own in self
+            .snapshot
+            .running
+            .iter_mut()
+            .flat_map(|own| &mut own.windows)
+        {
             // This may be from before the window began to fly.
             if let Some(flight) = air.borrow().flights.get(&own.hwnd) {
                 own.minimised = flight.down;
@@ -486,6 +523,10 @@ impl Dock {
             }
         }
         known.retain(|own, _| alive.contains(own));
+        self.tucked.retain(|own| alive.contains(own));
+        air.borrow_mut()
+            .flights
+            .retain(|own, _| alive.contains(own));
         let is_open = |app: &App| {
             let mut running = self.snapshot.running.iter();
             running.any(|own| own.app.key == app.key)
@@ -493,7 +534,7 @@ impl Dock {
         self.starts
             .retain(|(app, since)| !is_open(app) && since.elapsed() < HOPS);
         let active = self.snapshot.active.as_ref();
-        self.calls.retain(|key| match key {
+        self.calls.retain(|key, _| match key {
             Key::App(key) => active.is_none_or(|own| own.0 != *key),
             _ => false,
         });
@@ -504,7 +545,7 @@ impl Dock {
 
     fn make_genie(&mut self) {
         let mut air = self.air.borrow_mut();
-        if air.genie.is_none() {
+        if air.genie.is_none() && self.guard.is_some() {
             // It stays away from games, and then Windows animates its windows as always.
             air.genie = genie::Genie::new().ok();
             self.prepared.clear();
@@ -539,6 +580,7 @@ impl Dock {
     /// Shows all that is known now.
     fn refresh(&mut self) {
         self.shelf.follow(&self.snapshot);
+        self.shelf.0.retain(|own| !self.tucked.contains(own));
         let mut pins = self.settings.pins.clone();
         if let Some(own) = self.moved.as_ref().filter(|own| own.inside) {
             model::pin(&mut pins, &own.app, own.before.as_ref());
@@ -563,7 +605,11 @@ impl Dock {
         }
         self.air.borrow_mut().thumbs.keep(&self.shelf.0);
         let (now, scale) = (Instant::now(), self.screen.scale);
-        let hops: Vec<_> = self.items.iter().map(|own| (own.key(), self.hops(own))).collect();
+        let hops: Vec<_> = self
+            .items
+            .iter()
+            .map(|own| (own.key(), self.hops(own)))
+            .collect();
         self.view.update(|view, _, cx| {
             view.set_metrics(metrics, scale);
             view.show(faces, now);
@@ -585,7 +631,8 @@ impl Dock {
         if self.starts.iter().any(|own| own.0.key == item.app.key) {
             Some(Hops::Starts)
         } else {
-            self.calls.contains(&item.key()).then_some(Hops::Calls)
+            let since = self.calls.get(&item.key())?;
+            (since.elapsed() < CALLING).then_some(Hops::Calls)
         }
     }
 
@@ -646,7 +693,11 @@ impl Dock {
     }
 
     fn subject(&self, item: &Item) -> Subject {
-        if item.is_finder() { Subject::Finder } else { Subject::app(&item.app) }
+        if item.is_finder() {
+            Subject::Finder
+        } else {
+            Subject::app(&item.app)
+        }
     }
 
     fn item(&self, key: &str) -> Option<&Item> {
@@ -657,7 +708,11 @@ impl Dock {
     fn owner(&self, hwnd: isize) -> Option<(Item, String)> {
         self.items.iter().find_map(|item| {
             let window = item.windows().iter().find(|own| own.hwnd == hwnd)?;
-            let title = if window.title.is_empty() { &item.app.name } else { &window.title };
+            let title = if window.title.is_empty() {
+                &item.app.name
+            } else {
+                &window.title
+            };
             Some((item.clone(), title.clone()))
         })
     }
@@ -667,8 +722,7 @@ impl Dock {
         Style {
             look: self.settings.look(),
             small: side(self.metrics.art()),
-            large: (self.metrics.large > self.metrics.tile)
-                .then(|| side(self.metrics.large_art())),
+            large: (self.metrics.large > self.metrics.tile).then(|| side(self.metrics.large_art())),
         }
     }
 
@@ -716,7 +770,8 @@ impl Dock {
 
     /// Goes to its place on the screen, which may have changed.
     fn settle(&mut self) {
-        self.screen = Screen::main();
+        let taskbar = self.taskbar.is_none().then(taskbar::top).flatten();
+        self.screen = Screen::main(taskbar);
         let place = self.screen.bottom(HIGH);
         {
             let mut air = self.air.borrow_mut();
@@ -754,9 +809,7 @@ impl Dock {
         if !self.settings.replaces {
             self.taskbar = None;
         } else if self.taskbar.is_none() {
-            self.taskbar = taskbar::Hidden::new()
-                .inspect_err(|error| eprintln!("The taskbar stays: {error}"))
-                .ok();
+            self.taskbar = self.guard.as_ref().map(taskbar::Hidden::new);
         }
     }
 
@@ -838,7 +891,9 @@ impl Dock {
         }
         let before = self.starts.len();
         self.starts.retain(|own| own.1.elapsed() < HOPS);
-        if !self.shown || before != self.starts.len() {
+        let mut calls = self.calls.values().map(Instant::elapsed);
+        let quiet = calls.any(|own| (CALLING..CALLING * 2).contains(&own));
+        if !self.shown || before != self.starts.len() || quiet {
             self.refresh();
         }
     }
@@ -860,11 +915,15 @@ impl Dock {
                     self.frames.insert(hwnd, frame);
                 }
             }
+            EVENT_SYSTEM_MINIMIZESTART if self.tucked.contains(&hwnd) => {
+                self.set_minimised(hwnd, true);
+                self.refresh();
+            }
             EVENT_SYSTEM_MINIMIZESTART if is_known => {
                 self.set_minimised(hwnd, true);
                 self.shelf.add(hwnd);
                 let frame = self.frames.get(&hwnd).copied();
-                let seen = self.shown && !self.hidden && !self.settings.hides;
+                let seen = self.shown && !self.hidden;
                 {
                     let mut air = self.air.borrow_mut();
                     if air.genie.is_some() && seen && frame.is_some() {
@@ -878,6 +937,7 @@ impl Dock {
                 self.refresh();
             }
             EVENT_SYSTEM_MINIMIZEEND if is_known => {
+                self.tucked.remove(&hwnd);
                 let rises = {
                     let mut air = self.air.borrow_mut();
                     let rises = air.flights.get(&hwnd).is_some_and(|own| !own.down);
@@ -944,8 +1004,15 @@ impl Dock {
         if let Some((item, _)) = self.owner(hwnd)
             && self.snapshot.active.as_ref() != Some(&item.app.key)
         {
-            self.calls.insert(item.key());
-            self.refresh();
+            // It is told again and again, as long as the button of the app would flash.
+            let mut is_new = false;
+            self.calls.entry(item.key()).or_insert_with(|| {
+                is_new = true;
+                Instant::now()
+            });
+            if is_new {
+                self.refresh();
+            }
         }
     }
 
@@ -1155,9 +1222,13 @@ impl Dock {
         apps::open(app);
     }
 
-    /// Windows that are minimised stay so, unless there are no others.
+    /// Windows that are minimised stay so, unless there are no others. All that were hidden come
+    /// back together.
     fn bring(&mut self, running: &Running) {
+        let windows = || running.windows.iter().map(|own| own.hwnd);
+        let hidden: Vec<_> = windows().filter(|own| self.tucked.contains(own)).collect();
         match running.windows.first() {
+            _ if !hidden.is_empty() => apps::show_all(hidden),
             Some(last) if running.windows.iter().all(|own| own.minimised) => {
                 self.restore(last.hwnd);
             }
@@ -1185,7 +1256,7 @@ impl Dock {
         let around = self.air.borrow().place;
         let x = around.x + (around.w as i32) / 2 + (middle * scale) as i32;
         let high = (view::BELOW + self.metrics.high() / 2.) * scale;
-        let y = self.screen.whole.bottom - high as i32;
+        let y = self.screen.floor - high as i32;
         unsafe {
             let _ = KillTimer(Some(self.input), HOLDS);
         }
@@ -1213,7 +1284,7 @@ impl Dock {
         let (x, y) = (x + grab.0, y + grab.1);
         window.follow(x, y);
         let app = app.clone();
-        let up = f64::from(self.screen.whole.bottom - y) / self.screen.scale;
+        let up = f64::from(self.screen.floor - y) / self.screen.scale;
         let inside = up < self.metrics.high() + view::BELOW + self.metrics.tile * 0.6;
         let along = self.along(x);
         let own = Key::App(app.key.0.clone());
@@ -1255,6 +1326,46 @@ impl Dock {
             view.set_quiet(false);
         });
         self.refresh();
+    }
+
+    fn dragged(&mut self, told: drops::Told) -> bool {
+        let x = match &told {
+            drops::Told::Over(x) | drops::Told::Dropped(x, _) => Some(*x),
+            drops::Told::Left => None,
+        };
+        let own = x.map(|x| self.along(x)).and_then(|x| {
+            let own = self.view.update(|view, _, _| view.at(x, Instant::now()));
+            own.flatten().map(|own| own.0)
+        });
+        let own = own.filter(|own| match own {
+            Key::App(key) => self.item(key).is_some_and(|own| !own.is_finder()),
+            own => *own == Key::Trash,
+        });
+        let takes = own.is_some();
+        if let drops::Told::Dropped(_, files) = told {
+            match own {
+                Some(Key::App(key)) => {
+                    if let Some(item) = self.item(&key) {
+                        apps::open_with(&item.app, &files);
+                    }
+                }
+                Some(_) => apps::bin_files(&files),
+                None => {}
+            }
+            self.press(None);
+            self.point(None);
+            self.left();
+            return takes;
+        }
+        if x.is_some() && self.settings.hides {
+            self.set_away(false);
+        }
+        self.press(own);
+        self.point(x);
+        if x.is_none() {
+            self.left();
+        }
+        takes
     }
 
     // Menus.
@@ -1301,7 +1412,7 @@ impl Dock {
         // Above the glass, or above an icon that is higher than that.
         let icon = self.metrics.under() + size;
         let up = view::BELOW + self.metrics.high().max(icon) + view::TIP;
-        let y = whole.bottom - pixels(up);
+        let y = self.screen.floor - pixels(up);
         let mut left = x - pixels(f64::from(LEAD + AROUND));
         let right = x + pixels(f64::from(room.wide - LEAD + room.beside + AROUND));
         if right > whole.right {
@@ -1376,7 +1487,7 @@ impl Dock {
         let over = {
             let (_, y) = self.pointer();
             let high = (self.metrics.high() + view::BELOW) * self.screen.scale;
-            y > self.screen.whole.bottom - high as i32
+            y > self.screen.floor - high as i32
         };
         self.view.update(|view, _, cx| {
             view.set_quiet(false);
@@ -1440,7 +1551,11 @@ impl Dock {
             (Act::NewWindow, _) => apps::open_new_window(app),
             (Act::Show(hwnd), _) if self.shelf.0.contains(&hwnd) => self.restore(hwnd),
             (Act::Show(hwnd), _) => apps::show(hwnd),
-            (Act::Hide, Some(running)) => apps::hide(running),
+            (Act::Hide, Some(running)) => {
+                let windows = running.windows.iter().filter(|own| !own.minimised);
+                self.tucked.extend(windows.map(|own| own.hwnd));
+                apps::hide(running);
+            }
             (Act::Quit, Some(running)) => apps::quit(running),
             (Act::ForceQuit, Some(running)) => apps::force_quit(running),
             (Act::Reveal, _) => apps::reveal(app),
@@ -1475,8 +1590,7 @@ impl Dock {
         own.save();
         self.make_genie();
         self.replace_taskbar();
-        self.refresh();
-        self.reserve_room();
+        self.settle();
         self.set_away(self.settings.hides);
     }
 }
@@ -1492,6 +1606,9 @@ impl Drop for Dock {
         self.view.update(|view, _, _| view.hears = None);
         self.reservation = None;
         self.taskbar = None;
+        self.air.borrow_mut().genie = None;
+        self.guard = None;
+        self.mat = None;
         self.hand = Hand::Free;
         unsafe {
             for own in self.hooks.drain(..) {

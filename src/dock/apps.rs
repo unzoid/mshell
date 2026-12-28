@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 
 mod actions;
-mod count;
 mod favorites;
 mod identity;
 mod pinned;
@@ -20,7 +19,7 @@ mod tests;
 
 pub use actions::{
     bin_files, bring_forward, empty_bin, force_quit, hide, open, open_bin, open_new_window,
-    open_with, quit, reveal, show,
+    open_with, quit, reveal, show, show_all,
 };
 pub use pinned::{opens_at_login, pinned, set_opens_at_login};
 pub use watcher::Watcher;

@@ -110,11 +110,7 @@ pub enum Hops {
 
 const HOP: f64 = 0.7;
 /// The three hops of an app that calls: when, how long, and how high in points.
-const CALLS: [(f64, f64, f64); 3] = [
-    (0., 0.5, 69.),
-    (0.5, 0.326, 34.5),
-    (0.826, 0.212, 17.25),
-];
+const CALLS: [(f64, f64, f64); 3] = [(0., 0.5, 69.), (0.5, 0.326, 34.5), (0.826, 0.212, 17.25)];
 const CALL: f64 = 2.;
 
 impl Hops {

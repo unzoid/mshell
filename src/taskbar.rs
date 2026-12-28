@@ -1,23 +1,14 @@
-//! The taskbar of Windows goes out of the way while this one takes its place. A second process
-//! waits for the end of this one, however it ends, and brings the taskbar back.
-use crate::dock::process_exe;
-use std::{
-    os::windows::process::CommandExt as _,
-    path::PathBuf,
-    process::{Child, Command},
-};
+//! The taskbar of Windows goes out of the way while the Dock takes its place.
+use crate::{dock::process_exe, guard::Guard};
+use std::path::PathBuf;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM},
-        System::Threading::{
-            CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE,
-            WaitForSingleObject,
-        },
+        Foundation::{HWND, LPARAM, RECT},
         UI::{
             Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage},
             WindowsAndMessaging::{
-                FindWindowExW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, SW_SHOWNA,
-                ShowWindowAsync,
+                FindWindowExW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE,
+                SW_SHOWNA, ShowWindowAsync,
             },
         },
     },
@@ -46,7 +37,9 @@ fn of_class(class: PCWSTR) -> Vec<HWND> {
 
 /// The taskbar on the main screen.
 fn main() -> Option<HWND> {
-    of_class(w!("Shell_TrayWnd")).into_iter().find(|own| is_explorers(*own))
+    of_class(w!("Shell_TrayWnd"))
+        .into_iter()
+        .find(|own| is_explorers(*own))
 }
 
 fn all() -> Vec<HWND> {
@@ -119,28 +112,37 @@ fn show(stayed: bool) {
     note::forget();
 }
 
+/// The upper edge of a taskbar that is at the bottom of the main screen and stays there.
+pub fn top() -> Option<i32> {
+    let own = main().filter(|own| unsafe { IsWindowVisible(*own).as_bool() })?;
+    let mut at = RECT::default();
+    unsafe { GetWindowRect(own, &mut at).ok()? };
+    let wide = at.right - at.left > at.bottom - at.top;
+    (wide && at.top > 0 && !is_hiding_itself()).then_some(at.top)
+}
+
+/// Undoes what a process did that ended without doing so itself.
+pub fn bring_back() {
+    if let Some(stayed) = note::read() {
+        show(stayed);
+    }
+}
+
 /// As long as this is kept, the taskbar of Windows is not there.
 pub struct Hidden {
     /// It was always there before.
     stayed: bool,
-    guard: Child,
 }
 
 impl Hidden {
-    pub fn new() -> std::io::Result<Self> {
+    /// Nothing is hidden before somebody waits to bring it back.
+    pub fn new(_: &Guard) -> Self {
         // What was noted is from before somebody hid it, which never was undone.
         let stayed = note::read().unwrap_or_else(|| !is_hiding_itself());
         note::write(stayed);
-        // Nothing is hidden before somebody waits to bring it back.
-        let guard = Command::new(std::env::current_exe()?)
-            .arg("--guard")
-            .arg(std::process::id().to_string())
-            .arg(if stayed { "stayed" } else { "hid" })
-            .creation_flags((DETACHED_PROCESS | CREATE_NO_WINDOW).0)
-            .spawn()?;
-        let own = Self { stayed, guard };
+        let own = Self { stayed };
         own.keep();
-        Ok(own)
+        own
     }
 
     /// Explorer shows it again now and then, and makes a new one when it is started again.
@@ -160,19 +162,6 @@ impl Hidden {
 
 impl Drop for Hidden {
     fn drop(&mut self) {
-        // It must not take the end of this process for a crash.
-        let _ = self.guard.kill();
-        let _ = self.guard.wait();
         show(self.stayed);
     }
-}
-
-/// What the second process does.
-pub fn guard(process: u32, stayed: bool) {
-    unsafe {
-        if let Ok(own) = OpenProcess(PROCESS_SYNCHRONIZE, false, process) {
-            WaitForSingleObject(own, INFINITE);
-        }
-    }
-    show(stayed);
 }

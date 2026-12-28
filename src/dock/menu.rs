@@ -96,7 +96,7 @@ impl Level {
         let checks = items().any(|own| own.checked);
         let long = |own: &MenuItem| {
             let arrow = if own.submenu.is_some() { ARROW } else { 0. };
-            width(&own.title, window).min(MOST) + arrow
+            width(&own.title, window).ceil().min(MOST) + arrow
         };
         let wide = items().map(long).fold(LEAST, f32::max);
         let edges = 2. * (INSET + INDENT) + if checks { CHECK } else { 0. };
@@ -271,7 +271,10 @@ impl MenuView {
             cx.background_executor().timer(STAYS).await;
             let _ = own.update_in(cx, |own, window, cx| {
                 if let Some(row) = row
-                    && own.levels.get(level).is_some_and(|own| own.hot == Some(row))
+                    && own
+                        .levels
+                        .get(level)
+                        .is_some_and(|own| own.hot == Some(row))
                 {
                     own.unfold(level, row, window, cx);
                 }
@@ -364,16 +367,17 @@ impl MenuView {
                 .when(lit, |own| own.bg(gpui::rgb(0x0a84ff)))
                 .when(own.checks, |own| {
                     let check = div().w(px(CHECK)).flex_none();
-                    own.child(check.when(item.checked, |own| {
-                        own.child(sign(Symbol::CHECKMARK, 11.))
-                    }))
+                    own.child(
+                        check.when(item.checked, |own| own.child(sign(Symbol::CHECKMARK, 11.))),
+                    )
                 })
                 .child(
                     div()
                         .text_size(px(TEXT))
                         .line_height(px((TEXT * 1.3).round()))
                         .text_color(color)
-                        .min_w_0()
+                        .flex_none()
+                        .max_w(px(MOST))
                         .truncate()
                         .child(item.title.clone()),
                 )
@@ -490,7 +494,12 @@ impl Render for MenuView {
                     let area = place(bounds);
                     let material = material(area.size, scale);
                     let glass = glass.borrow();
-                    glass.set((area, ROUND.into()), tip.map(|at| (at, TAIL)), material, scale);
+                    glass.set(
+                        (area, ROUND.into()),
+                        tip.map(|at| (at, TAIL)),
+                        material,
+                        scale,
+                    );
                     glass.layer().set_opacity(seen.into());
                     uiui_render::paint(glass.layer(), view.origin, view, window);
                 },

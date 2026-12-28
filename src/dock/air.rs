@@ -46,12 +46,7 @@ const NAMES: f64 = 46.;
 const BESIDE: f64 = 24.;
 
 impl Air {
-    pub fn new(
-        thumbs: Thumbs,
-        input: HWND,
-        fly: u32,
-        engine: Option<Rc<BackdropEngine>>,
-    ) -> Self {
+    pub fn new(thumbs: Thumbs, input: HWND, fly: u32, engine: Option<Rc<BackdropEngine>>) -> Self {
         Self {
             thumbs,
             genie: None,

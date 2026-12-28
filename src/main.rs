@@ -5,6 +5,7 @@ mod controls;
 mod desktop;
 mod dock;
 mod glass;
+mod guard;
 mod ink;
 mod live;
 mod menu;
@@ -17,6 +18,8 @@ mod stage;
 mod switches;
 mod system;
 mod taskbar;
+
+use anyhow::Context as _;
 
 fn main() -> anyhow::Result<()> {
     let mut mode = "";
@@ -37,12 +40,9 @@ fn main() -> anyhow::Result<()> {
             "--compact" => macbook = false,
             "--reserve" => reserve = true,
             "--no-dock" => with_dock = false,
-            // Another one of us, which waits to bring the taskbar back.
             "--guard" => {
-                let (process, how) = (args.next(), args.next());
-                let process = process.and_then(|own| own.parse().ok());
-                anyhow::ensure!(process.is_some(), "--guard needs a process");
-                taskbar::guard(process.unwrap_or_default(), how.as_deref() == Some("stayed"));
+                let process = args.next().and_then(|own| own.parse().ok());
+                guard::wait(process.context("--guard needs a process")?);
                 return Ok(());
             }
             "--spotlight" => open_spotlight = true,

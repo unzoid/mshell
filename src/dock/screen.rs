@@ -23,12 +23,14 @@ use windows::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
     pub whole: RECT,
+    /// The Dock stands on this, which is the edge of the screen or a taskbar.
+    pub floor: i32,
     /// Pixels in a point.
     pub scale: f64,
 }
 
 impl Screen {
-    pub fn main() -> Self {
+    pub fn main(taskbar: Option<i32>) -> Self {
         unsafe {
             let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
             let mut info = MONITORINFO {
@@ -40,6 +42,7 @@ impl Screen {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
             Self {
                 whole: info.rcMonitor,
+                floor: taskbar.unwrap_or(info.rcMonitor.bottom),
                 scale: f64::from(x) / 96.,
             }
         }
@@ -49,12 +52,12 @@ impl Screen {
         self.whole.right - self.whole.left
     }
 
-    /// The lowest `points` of it.
+    /// The lowest `points` above the floor.
     pub fn bottom(&self, points: f64) -> CaptureRect {
         let high = (points * self.scale).round() as i32;
         CaptureRect {
             x: self.whole.left,
-            y: self.whole.bottom - high,
+            y: self.floor - high,
             w: self.width() as u32,
             h: high as u32,
         }
@@ -146,7 +149,12 @@ unsafe fn fills(hwnd: HWND, screen: RECT, ours: u32) -> Option<bool> {
         let mut name = [0; 32];
         let long = GetClassNameW(hwnd, &mut name).max(0) as usize;
         let name = String::from_utf16_lossy(&name[..long]);
-        let of_windows = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+        let of_windows = [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+        ];
         if process == ours || cloaked != 0 || of_windows.contains(&name.as_str()) {
             return None;
         }
