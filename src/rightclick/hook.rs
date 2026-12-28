@@ -7,7 +7,7 @@ use std::{
     cell::{Cell, RefCell},
     io,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU8, Ordering},
         mpsc,
     },
@@ -38,6 +38,8 @@ pub(super) struct Press {
     pub click: Click,
     pub start: Instant,
     state: AtomicU8,
+    /// Where the button went up, which is where the menu comes.
+    end: OnceLock<(i32, i32)>,
 }
 const HELD: u8 = 0;
 const UP: u8 = 1;
@@ -45,6 +47,9 @@ const GONE: u8 = 2;
 impl Press {
     pub fn held(&self) -> bool {
         self.state.load(Ordering::Acquire) == HELD
+    }
+    pub fn end(&self) -> (i32, i32) {
+        *self.end.get().unwrap_or(&(self.click.x, self.click.y))
     }
     /// It was no click for a menu after all.
     pub fn gone(&self) -> bool {
@@ -57,6 +62,8 @@ struct Orders {
     next: Option<Arc<Press>>,
     warm: bool,
     stop: bool,
+    /// Why Windows got a click, for the log.
+    passed: Option<&'static str>,
 }
 
 /// What the listener wants from the thread that has the helper. The newest click counts.
@@ -69,6 +76,9 @@ impl Inbox {
     fn tell(&self, act: impl FnOnce(&mut Orders)) {
         act(&mut self.orders.lock().unwrap());
         self.bell.notify_all();
+    }
+    fn passed(&self, why: &'static str) {
+        self.tell(|own| own.passed = Some(why));
     }
     /// Whether the menu that is there now has to go.
     pub fn calls(&self) -> bool {
@@ -185,6 +195,18 @@ fn listens(game: bool) -> bool {
     }
 }
 
+/// Another click puts the menu of Windows away, and ours comes instead.
+fn cancel(gui: &GUITHREADINFO) {
+    unsafe {
+        for own in [gui.hwndMenuOwner, gui.hwndCapture] {
+            if !own.is_invalid() {
+                let _ = PostMessageW(Some(own), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                return;
+            }
+        }
+    }
+}
+
 /// The list of files at this point, and how far a click may move.
 fn hit(pt: POINT) -> Option<(Click, (u32, u32))> {
     unsafe {
@@ -220,22 +242,19 @@ fn hit(pt: POINT) -> Option<(Click, (u32, u32))> {
                 parent = GetParent(parent).ok()?;
             }
             if class(parent) == "SHELLDLL_DefView" {
+                let menu = (gui.flags.0 & (GUI_INMENUMODE | GUI_POPUPMENUMODE).0) != 0;
                 let hit = Hit {
                     class: &class(target),
                     inside_view: within(parent, target),
-                    busy: gui.flags.0
-                        & (GUI_INMENUMODE
-                            | GUI_INMOVESIZE
-                            | GUI_POPUPMENUMODE
-                            | GUI_SYSTEMMENUMODE)
-                            .0
-                        != 0,
+                    busy: gui.flags.0 & (GUI_INMOVESIZE | GUI_SYSTEMMENUMODE).0 != 0,
                     editing: !gui.hwndCaret.is_invalid()
                         || matches!(
                             class(gui.hwndFocus).as_str(),
                             "Edit" | "RichEditD2DPT" | "RichEdit20W"
                         ),
-                    captured_elsewhere: !gui.hwndCapture.is_invalid() && gui.hwndCapture != target,
+                    captured_elsewhere: !menu
+                        && !gui.hwndCapture.is_invalid()
+                        && gui.hwndCapture != target,
                 };
                 let dpi = GetDpiForWindow(root);
                 let metric = |which| GetSystemMetricsForDpi(which, dpi).max(1) as u32;
@@ -249,9 +268,18 @@ fn hit(pt: POINT) -> Option<(Click, (u32, u32))> {
                     x: pt.x,
                     y: pt.y,
                 };
-                return hit
-                    .eligible()
-                    .then(|| (click, (metric(SM_CXDRAG), metric(SM_CYDRAG))));
+                if !hit.eligible() {
+                    INBOX.with_borrow(|own| {
+                        if let Some(own) = own {
+                            own.passed("Explorer was busy, or a name was being typed");
+                        }
+                    });
+                    return None;
+                }
+                if menu {
+                    cancel(&gui);
+                }
+                return Some((click, (metric(SM_CXDRAG), metric(SM_CYDRAG))));
             }
         }
         None
@@ -308,8 +336,14 @@ fn mouse(message: u32, event: &MSLLHOOKSTRUCT) -> bool {
     let mut own = GESTURE.get();
     let holds = match message {
         WM_MOUSEMOVE => {
-            if own.moved(event.pt.x, event.pt.y) {
+            let held = PRESS.with_borrow(|own| own.as_ref().map(|own| own.start.elapsed()));
+            if own.moved(event.pt.x, event.pt.y, held.unwrap_or_default()) {
                 give_back();
+                INBOX.with_borrow(|own| {
+                    if let Some(own) = own {
+                        own.passed("a drag");
+                    }
+                });
             }
             false
         }
@@ -321,6 +355,7 @@ fn mouse(message: u32, event: &MSLLHOOKSTRUCT) -> bool {
                     click,
                     start: Instant::now(),
                     state: AtomicU8::new(HELD),
+                    end: OnceLock::new(),
                 });
                 PRESS.set(Some(press.clone()));
                 INBOX.with_borrow(|own| {
@@ -335,6 +370,11 @@ fn mouse(message: u32, event: &MSLLHOOKSTRUCT) -> bool {
             Up::Pass => false,
             Up::Late => true,
             Up::Ours(_) => {
+                PRESS.with_borrow(|own| {
+                    if let Some(own) = own {
+                        let _ = own.end.set((event.pt.x, event.pt.y));
+                    }
+                });
                 settle(UP);
                 true
             }
@@ -357,7 +397,50 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-fn press(own: Owed) {
+/// Where a point is for `SendInput`, on all screens together.
+fn spot(at: i32, from: i32, all: i32) -> i32 {
+    let all = i64::from(all.max(1));
+    ((i64::from(at - from) * 65536 + 32768) / all) as i32
+}
+
+/// The click where it began, and the pointer back where it is, in one go.
+fn press_at(click: Click, own: Owed) {
+    let mut now = POINT::default();
+    let (x, y, w, h) = unsafe {
+        let _ = GetCursorPos(&mut now);
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let input = |at: Option<POINT>, how| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: at.map_or(0, |at| spot(at.x, x, w)),
+                dy: at.map_or(0, |at| spot(at.y, y, h)),
+                dwFlags: how,
+                ..Default::default()
+            },
+        },
+    };
+    let go = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    let mut all = vec![
+        input(Some(click.point()), go),
+        input(None, MOUSEEVENTF_RIGHTDOWN),
+    ];
+    if own == Owed::Click {
+        all.push(input(None, MOUSEEVENTF_RIGHTUP));
+    }
+    all.push(input(Some(now), go));
+    unsafe {
+        SendInput(&all, size_of::<INPUT>() as i32);
+    }
+}
+
+fn press() {
     let button = |how| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -368,9 +451,8 @@ fn press(own: Owed) {
         },
     };
     let all = [button(MOUSEEVENTF_RIGHTDOWN), button(MOUSEEVENTF_RIGHTUP)];
-    let count = if own == Owed::Down { 1 } else { 2 };
     unsafe {
-        SendInput(&all[..count], size_of::<INPUT>() as i32);
+        SendInput(&all, size_of::<INPUT>() as i32);
     }
 }
 
@@ -405,8 +487,8 @@ fn run(inbox: Arc<Inbox>, ready: mpsc::Sender<u32>) {
                     let mut own = GESTURE.get();
                     let owed = own.owed();
                     GESTURE.set(own);
-                    if let Some(own) = owed {
-                        press(own);
+                    if let Some((click, own)) = owed {
+                        press_at(click, own);
                     }
                 }
                 LISTEN if msg.wParam.0 == 0 => end(&mut mouse),
@@ -460,6 +542,9 @@ fn look(listener: u32, inbox: Arc<Inbox>, ready: mpsc::Sender<u32>) {
                 before = now;
                 let _ = PostThreadMessageW(listener, LISTEN, WPARAM(now as usize), LPARAM(0));
                 inbox.tell(|own| own.warm = now);
+                if !now {
+                    inbox.passed("no longer listening: a full screen, a game or quiet time");
+                }
             }
             if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 break;
@@ -537,7 +622,7 @@ pub(super) fn replay(own: &Press) {
         if away {
             let _ = SetCursorPos(click.x, click.y);
         }
-        press(Owed::Click);
+        press();
         if away {
             let _ = SetCursorPos(at.x, at.y);
         }
@@ -592,9 +677,9 @@ impl Listener {
 fn work(inbox: &Inbox, notify: &impl Fn(Event)) {
     let mut helper: Option<Helper> = None;
     loop {
-        let (press, warm) = {
+        let (press, warm, passed) = {
             let mut own = inbox.orders.lock().unwrap();
-            if own.next.is_none() && !own.stop {
+            if own.next.is_none() && !own.stop && own.passed.is_none() {
                 own = inbox
                     .bell
                     .wait_timeout(own, Duration::from_secs(1))
@@ -604,8 +689,11 @@ fn work(inbox: &Inbox, notify: &impl Fn(Event)) {
             if own.stop {
                 return;
             }
-            (own.next.take(), own.warm)
+            (own.next.take(), own.warm, own.passed.take())
         };
+        if let Some(why) = passed {
+            broker::note(why);
+        }
         if !warm && press.is_none() {
             helper = None;
             continue;
@@ -619,6 +707,7 @@ fn work(inbox: &Inbox, notify: &impl Fn(Event)) {
             helper = match helper.take() {
                 Some(own) => broker::serve_click(own, &press, inbox, notify),
                 None => {
+                    broker::note("no helper");
                     replay(&press);
                     None
                 }
@@ -743,6 +832,64 @@ mod tests {
                 .iter()
                 .any(|own| own.contains("held true") || own.contains("never"))
         );
+    }
+
+    #[test]
+    fn a_drag_begins_on_the_same_pixel() {
+        for (from, all) in [(0, 2560), (-1920, 4480), (0, 1366), (-1080, 5000)] {
+            for at in from..from + all {
+                let own = i64::from(spot(at, from, all));
+                assert_eq!((own * i64::from(all)) >> 16, i64::from(at - from));
+            }
+        }
+    }
+
+    /// The menu is one of this test. Only for a desktop that nobody sees.
+    #[test]
+    #[ignore = "opens a menu, run it on a hidden desktop"]
+    fn the_next_click_puts_the_menu_of_windows_away() {
+        let (send, thread) = mpsc::channel();
+        let menu = thread::spawn(move || unsafe {
+            let class = windows::core::w!("Static");
+            let style = WS_POPUP | WS_VISIBLE;
+            let none = Default::default();
+            let own = CreateWindowExW(
+                none, class, None, style, 0, 0, 300, 300, None, None, None, None,
+            );
+            let own = own.unwrap();
+            let menu = CreatePopupMenu().unwrap();
+            AppendMenuW(menu, MF_STRING, 1, windows::core::w!("Row")).unwrap();
+            send.send(GetCurrentThreadId()).unwrap();
+            let _ = SetForegroundWindow(own);
+            let _ = TrackPopupMenu(menu, TPM_RETURNCMD, 50, 50, None, own, None);
+        });
+        let thread = thread.recv().unwrap();
+        let look = || {
+            let mut gui = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe { GetGUIThreadInfo(thread, &mut gui) }
+                .ok()
+                .map(|()| gui)
+        };
+        let start = Instant::now();
+        let gui = loop {
+            assert!(start.elapsed() < Duration::from_secs(5), "no menu");
+            match look() {
+                Some(gui) if gui.flags.0 & GUI_INMENUMODE.0 != 0 => break gui,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        println!("flags {:#x}", gui.flags.0);
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        cancel(&gui);
+        while !menu.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(2), "it stayed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        println!("gone after {:?}", start.elapsed());
     }
 
     /// Only asks, and only what the shell asks when Explorer comes in front.

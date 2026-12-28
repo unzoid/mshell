@@ -406,8 +406,10 @@ fn summary(menu: &Menu) -> String {
     format!("[{}]", names.join(", "))
 }
 
-const ROOT: Duration = Duration::from_millis(500);
-const PRESENT: Duration = Duration::from_millis(180);
+/// Long enough for a helper that has just been started. A menu that is late is still better than
+/// another one than the time before.
+const ROOT: Duration = Duration::from_millis(2500);
+const PRESENT: Duration = Duration::from_millis(1500);
 const BRANCH: Duration = Duration::from_millis(750);
 const IDLE: Duration = Duration::from_secs(120);
 
@@ -594,7 +596,7 @@ impl Helper {
         if self.child.is_none() || write(&mut self.input, &Request::Dismiss).is_err() {
             return false;
         }
-        let until = Instant::now() + Duration::from_millis(300);
+        let until = Instant::now() + Duration::from_secs(1);
         loop {
             let left = until.saturating_duration_since(Instant::now());
             match self.recv.recv_timeout(left) {
@@ -650,6 +652,29 @@ fn expired(visible: bool, waiting: bool) -> End {
     }
 }
 
+/// Writes down why the menu of Windows came. Nothing of what was clicked is in it.
+pub(super) fn note(why: &str) {
+    let write = || -> Option<()> {
+        let folder =
+            std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Glass Shell");
+        let file = folder.join("menu.log");
+        let long = std::fs::metadata(&file).is_ok_and(|own| own.len() > 64 * 1024);
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!long)
+            .truncate(long)
+            .open(file)
+            .ok()?;
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let (h, m, s, ms) = (now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        writeln!(log, "{h:02}:{m:02}:{s:02}.{ms:03} {why}").ok()
+    };
+    if !super::testing() {
+        write();
+    }
+}
+
 /// Gives the helper back if it can take the next click.
 pub(super) fn serve_click(
     mut helper: Helper,
@@ -659,20 +684,42 @@ pub(super) fn serve_click(
 ) -> Option<Helper> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut offered = false;
-    let end = drive(&mut helper, press, inbox, token, |event| {
-        if matches!(event, Event::Show { .. }) {
-            offered = true
-        }
-        notify(event);
-    });
+    let offered = std::cell::Cell::new(false);
+    let run = |helper: &mut Helper| {
+        drive(helper, press, inbox, token, |event| {
+            if matches!(event, Event::Show { .. }) {
+                offered.set(true)
+            }
+            notify(event);
+        })
+    };
+    let mut end = run(&mut helper);
+    // It may have ended since the last click. Another one gets the same click.
+    if end.is_err()
+        && !offered.get()
+        && let Ok(own) = Helper::spawn()
+    {
+        helper = own;
+        end = run(&mut helper);
+    }
+    let offered = offered.get();
     if offered {
         notify(Event::Closed { token });
     }
     match end {
         Ok(End::Close) => {}
-        Ok(End::Native) => hook::native(press.click),
-        Ok(End::Replay) | Err(_) => hook::replay(press),
+        Ok(End::Native) => {
+            note("asked for, or a command or submenu failed");
+            hook::native(press.click);
+        }
+        Ok(End::Replay) | Err(_) => {
+            let after = press.start.elapsed().as_millis();
+            let why = end.err().map_or(String::new(), |err| format!(": {err}"));
+            note(&format!(
+                "no menu {after} ms after the press, offered {offered}{why}"
+            ));
+            hook::replay(press);
+        }
     }
     helper.rest(token).then_some(helper)
 }
@@ -717,14 +764,15 @@ fn drive(
         {
             offered = true;
             limit = Instant::now() + PRESENT;
+            let (x, y) = press.end();
             notify(Event::Show {
                 session: Session {
                     token,
                     send: helper.send.clone(),
                     decided: decided.0.clone(),
                 },
-                x: click.x,
-                y: click.y,
+                x,
+                y,
                 menu,
             });
         }

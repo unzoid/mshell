@@ -49,6 +49,8 @@ pub const ASKED: usize = usize::MAX;
 const ROOM: (f32, f32) = (960., 900.);
 /// Where in it the pointer is: most of a menu is to the right of it, and below.
 const BEFORE: (f32, f32) = (330., 90.);
+/// How far from there it may be when the button goes up.
+const SLIP: f32 = 80.;
 
 /// In the order and with the words of Windows, and the looks of a Mac.
 fn convert(menu: &Menu) -> uiui::Menu {
@@ -285,7 +287,7 @@ pub struct Clicks {
     token: Cell<Option<u64>>,
     place: Cell<CaptureRect>,
     /// A picture from before the menu, of which place and when.
-    early: Cell<Option<(CaptureRect, Instant, u64)>>,
+    early: Cell<Option<(CaptureRect, POINT, Instant, u64)>>,
     _listener: Option<Listener>,
 }
 
@@ -396,7 +398,7 @@ impl Clicks {
             let place = room(at, screen, scale);
             let picture = self.look(engine, own.hwnd, place);
             self.early
-                .set(picture.map(|own| (place, Instant::now(), own)));
+                .set(picture.map(|own| (place, at, Instant::now(), own)));
         }
     }
 
@@ -417,16 +419,21 @@ impl Clicks {
         let (Some(own), Some((screen, scale, main))) = (own, screen(at)) else {
             return session.native();
         };
-        let place = room(at, screen, scale);
+        // The pointer may have moved a little between the press and the release.
+        let near = |own: POINT| {
+            let far = (SLIP * scale) as u32;
+            own.x.abs_diff(at.x) <= far && own.y.abs_diff(at.y) <= far
+        };
+        let early = self.early.take().filter(|own| near(own.1));
+        let place = early.map_or_else(|| room(at, screen, scale), |own| own.0);
         // Only the main screen can be captured.
         // Windows may have been faster. The picture comes after that, as it takes longer on a screen
         // with a large scale.
         if !session.claims() {
             return;
         }
-        let early = self.early.take().is_some_and(|(of, at, picture)| {
-            of == place
-                && at.elapsed() < Duration::from_secs(1)
+        let early = early.is_some_and(|(_, _, when, picture)| {
+            when.elapsed() < Duration::from_secs(1)
                 && engine.is_some_and(|own| own.feed().latest_gen() == picture)
         });
         let glass = engine
