@@ -68,7 +68,7 @@ impl<'a> Source<'a> {
         let aspect = w.min(h) as f32 / w.max(h) as f32;
         let shape = if aspect < 0.948 || peak < 200 {
             Shape::Loose
-        } else if n / area > 0.915 {
+        } else if n / area > 0.915 && aspect > 0.985 {
             Shape::Plate
         } else if errors as f32 / area < 0.021 {
             Shape::Disc

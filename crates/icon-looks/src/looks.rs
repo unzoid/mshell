@@ -42,7 +42,7 @@ impl Glass {
             let plate = 0.15 * (1. - y);
             (mono * (1.06 - 0.60 * y * y) + plate * (1. - mono) + 0.70 * rim).min(1.12)
         } else {
-            (mono * (0.8506 * 1.087 - 0.46 * y * y) + 0.20 * rim).min(1.)
+            (mono * (0.8506 * 1.087 - 0.46 * y * y) + 0.18 * rim).min(1.)
         };
         // White at alpha v over b gives v + b(1-v), exactly Screen.
         // For a colour, use the brightest channel to keep RGB premultiplied.
@@ -79,7 +79,7 @@ pub fn paint(texture: &Texture, look: Look, art: &mut Pixmap) {
             let (rgb, alpha) = if let Some(glass) = &glass {
                 let top = level.sample(u, v - 1. / size).alpha;
                 let bottom = level.sample(u, v + 1. / size).alpha;
-                let glint = (sample.alpha - top.min(bottom)).max(0.) * 0.22;
+                let glint = (sample.alpha - top.min(bottom)).max(0.) * 0.30;
                 glass.pixel(sample.mono + glint, v, edge.light)
             } else {
                 let c = if look == Look::Dark {

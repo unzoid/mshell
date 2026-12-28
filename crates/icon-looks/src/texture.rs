@@ -15,6 +15,34 @@ fn byte(x: f32) -> u8 {
     (x + 0.5) as u8
 }
 
+// A soft contact shadow separates white pages and pale tools from the new
+// plate. Sum the coverage once so the blur costs the same at every size.
+fn shadow(pixels: &mut [Texel], side: usize) {
+    let stride = side + 1;
+    let mut sum = vec![0u32; stride * stride];
+    for y in 0..side {
+        let mut row = 0;
+        for x in 0..side {
+            row += pixels[y * side + x][7] as u32;
+            sum[(y + 1) * stride + x + 1] = sum[y * stride + x + 1] + row;
+        }
+    }
+    let r = side / 32;
+    for y in r..side - r {
+        let top = y.saturating_sub(r + r / 2) * stride;
+        let bottom = (y + r - r / 2) * stride;
+        for x in r..side - r {
+            let area =
+                sum[bottom + x + r] + sum[top + x - r] - sum[top + x + r] - sum[bottom + x - r];
+            let pixel = &mut pixels[y * side + x];
+            let shade = area as f32 / (4 * r * r) as f32 * (1. - pixel[7] as f32 / 255.) * 0.26;
+            for c in &mut pixel[..3] {
+                *c = byte(*c as f32 - shade);
+            }
+        }
+    }
+}
+
 impl Texture {
     pub fn from_icon(image: &Pixmap) -> Option<Self> {
         let src = Source::crop(image)?;
@@ -38,6 +66,10 @@ impl Texture {
                     byte(s.alpha * 255.),
                 ]);
             }
+        }
+
+        if layers.casts_shadow() {
+            shadow(&mut pixels, side);
         }
 
         // Box filter once at load time. At small sizes a single bilinear

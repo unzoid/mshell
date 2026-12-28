@@ -10,12 +10,15 @@ pub(crate) struct Layers<'a> {
     inset: f32,
     scale: f32,
     pale_sign: bool,
+    radius: f32,
     black_sign: bool,
+    picture: bool,
 }
 
 pub(crate) struct Row {
     y: f32,
     background: Rgb,
+    right: Rgb,
 }
 
 pub(crate) struct Sample {
@@ -64,18 +67,37 @@ impl<'a> Layers<'a> {
         let ground = median(&samples);
         let matches = |c: &&Rgb| difference(**c, ground) < 5.;
         let flat = samples.iter().filter(matches).count() >= 90;
-        let mut inset = 0.024;
+        let mut inset = 0.03;
+        let mut radius = 0.49;
 
         if source.shape == Shape::Disc {
             // A multicolour wheel, dial or glossy button needs its own outline.
-            let outer = ring(&source, 0.45);
-            let mismatch = outer
+            let outer = ring(&source, 0.47);
+            let across = ring(&source, 0.44);
+            let jumps = across
                 .iter()
-                .zip(outer.iter().rev().cycle().skip(47))
-                .filter(|(a, b)| difference(**a, **b) > 38.)
+                .zip(&outer)
+                .filter(|(a, b)| difference(**a, **b) > 30.)
                 .count();
-            if mismatch > 30 || difference(median(&outer), ground) > 65. {
+            let mismatch = across
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| difference(**a, across[(144 - i) % 96]) > 38.)
+                .count();
+            let detail = across
+                .iter()
+                .zip(across.iter().cycle().skip(1))
+                .filter(|(a, b)| difference(**a, **b) > 24.)
+                .count();
+            if mismatch > 30 || detail > 9 || (jumps > 10 && jumps < 90) {
                 source.shape = Shape::Loose;
+            } else if jumps >= 90 {
+                // Keep the inside of a light keyline, but discard a dial with a metal bezel.
+                if outer.iter().all(|c| low(*c) > 198.) {
+                    radius = 0.435
+                } else {
+                    source.shape = Shape::Loose
+                }
             }
         }
         if source.shape == Shape::Plate {
@@ -118,6 +140,15 @@ impl<'a> Layers<'a> {
         }
         let pale_sign = pale * 2 > count;
         let black_sign = black * 2 > count;
+        let picture = source.shape == Shape::Plate
+            && !pale_sign
+            && !black_sign
+            && luma(ground) > 75.
+            && samples
+                .iter()
+                .filter(|c| difference(**c, ground) > 40.)
+                .count()
+                > 20;
         let scale = match source.shape {
             Shape::Disc if count > 25 => (0.735 * 64. / (right + 1 - left) as f32).clamp(1., 1.24),
             Shape::Loose => 0.73,
@@ -130,7 +161,9 @@ impl<'a> Layers<'a> {
             inset,
             scale,
             pale_sign,
+            radius,
             black_sign,
+            picture,
         }
     }
 
@@ -140,7 +173,36 @@ impl<'a> Layers<'a> {
         } else {
             self.ground
         };
-        Row { y, background }
+        if self.source.shape == Shape::Plate
+            && self.pale_sign
+            && !self.flat
+            && luma(background) > 55.
+        {
+            let v = y.clamp(0.10, 0.90);
+            let edge = |u| {
+                let c = self.square(u, v);
+                if low(c) > low(background) + 88. {
+                    background
+                } else {
+                    c
+                }
+            };
+            Row {
+                y,
+                background: edge(0.105),
+                right: edge(0.895),
+            }
+        } else {
+            Row {
+                y,
+                background,
+                right: background,
+            }
+        }
+    }
+
+    pub fn casts_shadow(&self) -> bool {
+        self.source.shape == Shape::Loose
     }
 
     fn loose(&self, x: f32, y: f32) -> Sample {
@@ -155,7 +217,7 @@ impl<'a> Layers<'a> {
         let tone = if src.black || src.white {
             1.
         } else {
-            0.12 + 0.81 * light + 0.10 * (high(c) - low(c)) / 255.
+            0.20 + 0.76 * light + 0.12 * (high(c) - low(c)) / 255.
         };
         Sample {
             color: mix([255. - 19. * y; 3], ink, alpha),
@@ -185,15 +247,23 @@ impl<'a> Layers<'a> {
     }
 
     pub fn at(&self, x: f32, row: &Row) -> Sample {
-        let Row { y, background: bg } = *row;
+        let y = row.y;
+        let bg = mix(row.background, row.right, (x - 0.105) / 0.79);
         let c = match self.source.shape {
             Shape::Loose => return self.loose(x, y),
             Shape::Plate => self.square(x, y),
             Shape::Disc => {
                 let u = (x - 0.5) / self.scale;
                 let v = (y - 0.5) / self.scale;
-                if u * u + v * v > 0.48 * 0.48 {
-                    bg
+                if u * u + v * v > self.radius * self.radius {
+                    // Carry an arm that crosses the old circle out to the edge.
+                    if self.radius > 0.48 && v.abs() < 0.4 && !self.flat {
+                        let end = (self.radius * self.radius - v * v).sqrt() * u.signum();
+                        let c = self.source.sample(0.5 + end, 0.5 + v).0;
+                        if difference(c, bg) > 60. { c } else { bg }
+                    } else {
+                        bg
+                    }
                 } else {
                     self.source.sample(0.5 + u, 0.5 + v).0
                 }
@@ -202,12 +272,30 @@ impl<'a> Layers<'a> {
         let light = luma(c);
         let base = luma(bg);
         let delta = difference(c, bg);
+        if self.picture {
+            let tone = ((light - 40.) / 185.).clamp(0., 1.);
+            return Sample {
+                color: c,
+                dark: mix([49. - 29. * y; 3], c, tone.sqrt()),
+                mono: tone,
+                alpha: 1.,
+            };
+        }
         let mut color = c;
-        let (alpha, mono) = if self.pale_sign && low(bg) < 150. {
+        let (alpha, mono) = if self.pale_sign && low(self.ground) < 150. {
             // A light glyph on colour. The darkest channel gives the most
             // separation, even on a bright blue plate.
-            let strength = ((low(c) - low(bg) - 5.) / (244. - low(bg))).clamp(0., 1.);
-            let a = (strength * 1.65).min(1.);
+            let strength = ((low(c) - low(bg) - 5.) / (244. - low(bg)).max(25.)).clamp(0., 1.);
+            let shaped = self.source.shape == Shape::Plate && !self.flat && luma(self.ground) > 55.;
+            let a = if shaped {
+                // A coloured highlight on the ground is still saturated.
+                // A pale sign loses chroma even where its lower half is in shade.
+                let achromatic = 1. - (high(c) - low(c)) / (high(bg) - low(bg)).max(25.);
+                let separation = (0.6 * strength + 0.4 * achromatic).min(1.5 * strength);
+                ((separation - 0.18) * 5.).clamp(0., 1.)
+            } else {
+                (strength * 1.2).min(1.)
+            };
             if self.flat
                 && base < 115.
                 && base > 55.
@@ -223,7 +311,16 @@ impl<'a> Layers<'a> {
                 let sign = mix([255.; 3], bottom, 0.6 * y * y);
                 color = mix(plate, sign, strength);
             }
-            (a, strength)
+            let tone = if shaped {
+                a * (0.62 + 0.38 * strength)
+            } else {
+                strength
+            };
+            if self.source.shape == Shape::Disc && self.flat {
+                let ink = mix([255.; 3], bg, 0.21 * y * y);
+                color = mix(bg, ink, strength);
+            }
+            (a, tone)
         } else if self.black_sign {
             let a = ((base - light) / (base - 20.).max(1.)).clamp(0., 1.);
             (a, a)
@@ -236,14 +333,18 @@ impl<'a> Layers<'a> {
             };
             (a, a * tone.clamp(0., 1.))
         };
-        let dark = if luma(self.ground) < 72. {
+        let dark = if luma(self.ground) < 72. && high(self.ground) < 135. {
             color
         } else if self.black_sign {
             mix([49. - 29. * y; 3], [240.; 3], alpha)
         } else {
-            // Recover premultiplied ink before exchanging its background.
-            let plate = 49. - 29. * y;
-            std::array::from_fn(|i| c[i] + (plate - bg[i]) * (1. - alpha))
+            let plate = [49. - 29. * y; 3];
+            let ink = if self.pale_sign {
+                mix([245.; 3], c, (3. * alpha - 2.).max(0.))
+            } else {
+                c
+            };
+            mix(plate, ink, alpha)
         };
         Sample {
             color,

@@ -31,7 +31,7 @@ impl Edge {
             Look::Default | Look::Dark => {
                 let band = (1. - d / (40. * unit)).max(0.) * vertical;
                 let bias = band / (1. + 10.5 * (1. - band));
-                0.22 * line * vertical + (if dy < 0. { 0.55 } else { 0.275 }) * bias
+                0.22 * line * (0.25 + 0.75 * vertical) + (if dy < 0. { 0.55 } else { 0.275 }) * bias
             }
             _ => {
                 let (hard, soft) = match look {
@@ -41,7 +41,7 @@ impl Edge {
                 };
                 let band = (1. - d / (44. * unit)).max(0.)
                     * ((vertical - std::f32::consts::FRAC_1_SQRT_2) / 0.2929).max(0.);
-                hard * line * vertical + soft * band
+                hard * line * (0.20 + 0.80 * vertical) + soft * band
             }
         };
         Self { coverage, light }
@@ -61,7 +61,22 @@ fn depth(x: f32, y: f32, side: f32) -> f32 {
     if i >= INSET.len() - 1 {
         return x.min(y);
     }
-    let slope = INSET[i + 1] - INSET[i];
-    let height = INSET[i] + slope * (t - i as f32);
-    (x.min(y) - height * step) / ((1. + slope).powi(2) + slope * slope).sqrt()
+    let a = INSET[i];
+    let b = INSET[i + 1];
+    let m = if i == 0 {
+        -2.
+    } else {
+        (b - INSET[i - 1]) * 0.5
+    };
+    let n = if i + 2 == INSET.len() {
+        0.
+    } else {
+        (INSET[i + 2] - a) * 0.5
+    };
+    let c = 3. * (b - a) - 2. * m - n;
+    let d = 2. * (a - b) + m + n;
+    let f = t - i as f32;
+    let height = a + f * (m + f * (c + f * d));
+    let slope = (m + f * (2. * c + 3. * f * d)) / 4.;
+    (x.min(y) - height * side / 104.) / ((1. + slope).powi(2) + slope * slope).sqrt()
 }
