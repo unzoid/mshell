@@ -320,6 +320,7 @@ impl crate::overlay::FrameSource for BackdropFeed {
 /// Who has a panel open. One closes while another opens, and then the picture is the other's.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Reader {
+    Menu,
     Bar,
     Dock,
 }
@@ -759,7 +760,7 @@ fn capture_thread(
     let mut drop_panel_at: Option<Instant> = None;
     let mut pass = Pass::default();
     loop {
-        let (is_sync, sync_req, rect, strip, bottom) = {
+        let (is_sync, sync_req, rect, strip, bottom, menu) = {
             let mut ctrl = lock.lock().unwrap();
             let mut due = false;
             loop {
@@ -788,6 +789,7 @@ fn capture_thread(
                         if strip { ctrl.strip } else { ctrl.rect },
                         strip,
                         ctrl.bottom,
+                        ctrl.reader == Reader::Menu && synchronous,
                     );
                 }
                 if strip && ctrl.strip.w == 0 && drop_panel_at.is_none() {
@@ -824,7 +826,9 @@ fn capture_thread(
         let parts = parts(rect, WIDE, bottom);
         pass.go_to(rect, is_sync);
         let mut got = Got::Nothing;
-        if let Some(part) = parts.get(pass.next) {
+        // A context menu has no opening animation or polling to fill the rest later.
+        let count = if menu { parts.len() } else { 1 };
+        for part in parts.iter().skip(pass.next).take(count) {
             let began = Instant::now();
             loop {
                 let sure = pass.stale > 1 || began.elapsed() > PATIENCE;
@@ -834,6 +838,12 @@ fn capture_thread(
                     break;
                 }
                 thread::sleep(Duration::from_millis(1));
+            }
+            if menu && got == Got::Nothing {
+                break;
+            }
+            if menu && got == Got::Changed {
+                pass.held = true;
             }
         }
         panel_buffer |= !strip && matches!(got, Got::Same | Got::Changed);

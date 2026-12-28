@@ -1374,7 +1374,7 @@ type QuitHook = Box<dyn FnOnce(&mut gpui::App)>;
 /// synchronously on the UI thread (including from Win32 `WndProc`).
 #[derive(Clone)]
 pub struct Stage {
-    app: AsyncApp,
+    pub(crate) app: AsyncApp,
     window: WindowHandle<GlassView>,
     hwnd: HWND,
     topmost: bool,
